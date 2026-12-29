@@ -47,7 +47,13 @@ class LegislationTools:
         return [
             Tool(
                 name="search_consolidated_legislation",
-                description="Busca normas en la legislación consolidada del BOE",
+                description=(
+                    "Busca normas en la Legislación Consolidada del BOE (leyes, códigos y reglamentos consolidados). "
+                    "NOTA: NO incluye disposiciones no consolidadas del Diario del BOE (convocatorias electorales, "
+                    "nombramientos, ceses, subvenciones puntuales o anuncios); para ellas usa `get_boe_summary`, "
+                    "`get_boe_summary_range`, `watch_boe_changes` o `read_boe_document`. "
+                    "Usa 2–4 palabras clave oficiales sin nombres propios para mejores resultados."
+                ),
                 annotations=READ_ONLY_TOOL_ANNOTATIONS,
                 inputSchema={
                     "type": "object",
@@ -463,11 +469,17 @@ class LegislationTools:
                 if query:
                     palabras = [w for w in query.split() if len(w) > 3]
                     if len(palabras) > 1:
-                        sugerencias.append(f"- Prueba con una sola palabra clave: `{palabras[0]}`")
+                        sugerencias.append(f"- Acorta la consulta a 2–3 palabras clave oficiales (sin nombres propios), p. ej.: `{palabras[0]}`")
                     sugerencias.append("- Usa la denominación técnica oficial en lugar de sinónimos comunes")
                     sugerencias.append("- Busca por título exacto con el parámetro `title`")
                 if not include_derogated:
                     sugerencias.append("- Activa `include_derogated: true` para incluir normas derogadas")
+                sugerencias.append(
+                    "- Recuerda que esta herramienta solo busca en **Legislación Consolidada**; "
+                    "si buscas decretos de convocatoria electoral, nombramientos, resoluciones puntuales o anuncios "
+                    "del Diario del BOE, usa `get_boe_summary` / `get_boe_summary_range` / `watch_boe_changes` por fecha, "
+                    "o `read_boe_document` si ya conoces el identificador `BOE-A-...`"
+                )
                 sugerencias.append("- Consulta `get_matters_table` o `get_legal_ranges_table` para encontrar los códigos de filtro correctos")
 
                 msg = f"No se encontraron normas para «{query or title}»."
@@ -597,9 +609,18 @@ class LegislationTools:
             content_parts = []
             
             if include_metadata:
-                metadata_response = await self.client.get_law_by_id(law_id, 'metadatos')
-                if metadata_response.get('data'):
-                    content_parts.append(self._format_law_metadata(metadata_response['data']))
+                try:
+                    metadata_response = await self.client.get_law_by_id(law_id, 'metadatos')
+                    if metadata_response.get('data'):
+                        content_parts.append(self._format_law_metadata(metadata_response['data']))
+                except APIError as e:
+                    if e.codigo == 404:
+                        fallback = await self._try_diario_fallback(
+                            law_id, include_full_text=include_full_text
+                        )
+                        if fallback:
+                            return [TextContent(type="text", text=fallback)]
+                    raise
 
             if include_analysis:
                 try:
@@ -1640,11 +1661,88 @@ class LegislationTools:
             return [TextContent(type="text", text=formatted)]
 
         except APIError as e:
+            if e.codigo == 404:
+                fallback = await self._try_diario_fallback(law_id, include_full_text=False)
+                if fallback:
+                    return [TextContent(type="text", text=fallback)]
             logger.error(f"Error de API obteniendo metadatos de {law_id}: {e}")
             return [TextContent(type="text", text=f"Error accediendo a la norma {law_id}: {e.mensaje}")]
         except Exception as e:
             logger.error(f"Error inesperado obteniendo metadatos: {e}")
             return [TextContent(type="text", text=f"Error interno: {str(e)}")]
+
+    async def _try_diario_fallback(
+        self, law_id: str, include_full_text: bool = False
+    ) -> Optional[str]:
+        """Fallback automático al XML del Diario BOE cuando una norma da 404 en Legislación Consolidada."""
+        getter = getattr(self.client, "get_diario_document_xml", None)
+        if getter is None:
+            return None
+        try:
+            diario_resp = await getter(law_id)
+        except Exception:
+            return None
+
+        data = diario_resp.get("data") if isinstance(diario_resp, dict) else None
+        if not isinstance(data, dict) or not data.get("metadatos"):
+            return None
+
+        meta = data["metadatos"]
+        output = [
+            f"# 📜 {meta.get('titulo') or law_id}",
+            "",
+            "> ℹ️ **Documento del Diario del BOE (no consolidado):** esta disposición no figura en el "
+            "índice de *Legislación Consolidada* del BOE, por lo que sus metadatos se han recuperado "
+            "directamente de la publicación oficial del Diario del BOE (`xml.php`).",
+            "",
+            "## Información básica",
+            f"- **Identificador BOE:** `{meta.get('identificador', law_id)}`",
+        ]
+        if meta.get("fecha_publicacion"):
+            output.append(
+                f"- **Fecha de publicación:** {format_date_spanish(meta['fecha_publicacion'])}"
+            )
+        if meta.get("fecha_disposicion"):
+            output.append(
+                f"- **Fecha de disposición:** {format_date_spanish(meta['fecha_disposicion'])}"
+            )
+        if meta.get("numero_oficial"):
+            output.append(f"- **Número oficial:** {meta['numero_oficial']}")
+        if meta.get("departamento"):
+            output.append(f"- **Departamento:** {meta['departamento']}")
+        if meta.get("rango"):
+            output.append(f"- **Rango normativo:** {meta['rango']}")
+        if meta.get("diario_numero"):
+            sec = f" · Sección {meta['seccion']}" if meta.get("seccion") else ""
+            pags = (
+                f" · págs. {meta['pagina_inicial']}-{meta['pagina_final']}"
+                if meta.get("pagina_inicial") and meta.get("pagina_final")
+                else ""
+            )
+            output.append(f"- **Diario:** {meta.get('diario', 'BOE')} núm. {meta['diario_numero']}{sec}{pags}")
+
+        output.append("")
+        output.append("## Enlaces oficiales")
+        if meta.get("url_html"):
+            output.append(f"- **Publicación oficial (HTML):** {meta['url_html']}")
+        if meta.get("url_pdf"):
+            output.append(f"- **Publicación oficial (PDF):** {meta['url_pdf']}")
+        if meta.get("url_xml"):
+            output.append(f"- **Publicación oficial (XML):** {meta['url_xml']}")
+
+        texto_html = data.get("texto_html", "")
+        if include_full_text and texto_html:
+            output.append("")
+            output.append("## 📄 Texto oficial")
+            output.append("")
+            output.append(self._clean_html_content(texto_html))
+        else:
+            output.append("")
+            output.append(
+                f"💡 Usa `read_boe_document` con `source: \"{law_id}\"` para leer el texto completo de esta disposición."
+            )
+
+        return "\n".join(output)
 
     # =========================================================================
     # list_related_laws

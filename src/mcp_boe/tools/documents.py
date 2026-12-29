@@ -326,11 +326,13 @@ class DocumentTools:
             return None
 
         # Comprobar si la respuesta es un error del BOE
-        error_el = root.find(".//error")
-        if error_el is not None and root.find(".//texto") is None:
+        # IMPORTANTE: en el XML del BOE existe un <texto> dentro de <analisis><referencias>
+        # antes del <texto> raíz del documento; buscar primero el hijo directo `root.find("texto")`.
+        texto_el = root.find("texto")
+        if texto_el is None:
+            texto_el = root.find(".//texto")
+        if root.find("error") is not None and texto_el is None:
             return None
-
-        texto_el = root.find(".//texto")
         if texto_el is None:
             return None
 
@@ -342,7 +344,9 @@ class DocumentTools:
         if not body_markdown:
             return None
 
-        metadatos = root.find(".//metadatos")
+        metadatos = root.find("metadatos")
+        if metadatos is None:
+            metadatos = root.find(".//metadatos")
         titulo = (metadatos.findtext("titulo") or "").strip() if metadatos is not None else ""
         identificador = (
             (metadatos.findtext("identificador") or "").strip() if metadatos is not None else ""
