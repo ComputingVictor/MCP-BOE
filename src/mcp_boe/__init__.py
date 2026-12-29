@@ -64,7 +64,7 @@ PACKAGE_INFO = {
     "description": __description__,
     "author": __author__,
     "email": __email__,
-    "url": "https://github.com/tuusuario/mcp-boe",
+    "url": "https://github.com/ComputingVictor/MCP-BOE",
     "license": "MIT",
-    "python_requires": ">=3.8",
+    "python_requires": ">=3.10",
 }

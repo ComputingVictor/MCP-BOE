@@ -13,6 +13,13 @@ from datetime import datetime
 from mcp.types import TextContent, ImageContent, EmbeddedResource, Tool
 
 from ..utils.http_client import BOEHTTPClient, APIError
+from ..utils.formatting import (
+    READ_ONLY_TOOL_ANNOTATIONS,
+    clean_html_to_markdown,
+    format_date_short,
+    format_date_spanish,
+    generate_unified_diff,
+)
 from ..models.boe_models import (
     ConsolidatedLawSearchResult,
     ConsolidatedLaw,
@@ -40,6 +47,7 @@ class LegislationTools:
             Tool(
                 name="search_consolidated_legislation",
                 description="Busca normas en la legislación consolidada del BOE",
+                annotations=READ_ONLY_TOOL_ANNOTATIONS,
                 inputSchema={
                     "type": "object",
                     "properties": {
@@ -99,6 +107,7 @@ class LegislationTools:
             Tool(
                 name="get_consolidated_law",
                 description="Obtiene el texto completo y metadatos de una norma consolidada específica",
+                annotations=READ_ONLY_TOOL_ANNOTATIONS,
                 inputSchema={
                     "type": "object",
                     "properties": {
@@ -134,7 +143,11 @@ class LegislationTools:
             ),
             Tool(
                 name="get_law_text_block",
-                description="Obtiene un bloque específico del texto de una norma (artículo, disposición, etc.)",
+                description=(
+                    "Obtiene un bloque específico del texto de una norma (artículo, disposición, etc.). "
+                    "Opcionalmente acepta una fecha para consultar la redacción histórica vigente en ese momento."
+                ),
+                annotations=READ_ONLY_TOOL_ANNOTATIONS,
                 inputSchema={
                     "type": "object",
                     "properties": {
@@ -146,6 +159,10 @@ class LegislationTools:
                         "block_id": {
                             "type": "string",
                             "description": "ID del bloque de texto (ej: 'a1' para artículo 1, 'dd' para disposición derogatoria)"
+                        },
+                        "date": {
+                            "type": "string",
+                            "description": "Fecha opcional en formato AAAAMMDD o YYYY-MM-DD para consultar la redacción histórica vigente en esa fecha"
                         }
                     },
                     "required": ["law_id", "block_id"],
@@ -155,6 +172,7 @@ class LegislationTools:
             Tool(
                 name="get_law_structure",
                 description="Obtiene el índice/estructura de una norma (títulos de artículos, disposiciones, etc.)",
+                annotations=READ_ONLY_TOOL_ANNOTATIONS,
                 inputSchema={
                     "type": "object", 
                     "properties": {
@@ -171,6 +189,7 @@ class LegislationTools:
             Tool(
                 name="find_related_laws",
                 description="Encuentra leyes relacionadas (que modifican, derogan o son modificadas por una norma)",
+                annotations=READ_ONLY_TOOL_ANNOTATIONS,
                 inputSchema={
                     "type": "object",
                     "properties": {
@@ -198,6 +217,7 @@ class LegislationTools:
                     "detectando artículos añadidos, modificados o eliminados. "
                     "Útil para entender qué cambió en una norma a lo largo del tiempo."
                 ),
+                annotations=READ_ONLY_TOOL_ANNOTATIONS,
                 inputSchema={
                     "type": "object",
                     "properties": {
@@ -232,6 +252,7 @@ class LegislationTools:
                     "sin necesidad de devolver la norma entera. "
                     "Devuelve únicamente los artículos que coinciden, con un fragmento del texto relevante."
                 ),
+                annotations=READ_ONLY_TOOL_ANNOTATIONS,
                 inputSchema={
                     "type": "object",
                     "properties": {
@@ -269,6 +290,7 @@ class LegislationTools:
                     "enlaces) sin cargar el texto completo. Más rápido que get_consolidated_law "
                     "cuando solo se necesita información descriptiva."
                 ),
+                annotations=READ_ONLY_TOOL_ANNOTATIONS,
                 inputSchema={
                     "type": "object",
                     "properties": {
@@ -289,6 +311,7 @@ class LegislationTools:
                     "qué tipos de relaciones incluir (derogaciones, desarrollo reglamentario, "
                     "referencias genéricas). Complementa a find_related_laws con más opciones de filtrado."
                 ),
+                annotations=READ_ONLY_TOOL_ANNOTATIONS,
                 inputSchema={
                     "type": "object",
                     "properties": {
@@ -638,23 +661,12 @@ class LegislationTools:
         output.append(f"- **Identificador BOE:** `{metadata.get('identificador')}`")
         
         # Fechas importantes
-        pub_date = metadata.get('fecha_publicacion', '')
-        if pub_date and len(pub_date) == 8:
-            try:
-                date_obj = datetime.strptime(pub_date, '%Y%m%d')
-                pub_date = date_obj.strftime('%d de %B de %Y')
-            except ValueError:
-                pass
+        pub_date = format_date_spanish(metadata.get('fecha_publicacion', ''))
         output.append(f"- **Fecha de publicación:** {pub_date}")
         
         vigor_date = metadata.get('fecha_vigencia', '')
-        if vigor_date and len(vigor_date) == 8:
-            try:
-                date_obj = datetime.strptime(vigor_date, '%Y%m%d')
-                vigor_date = date_obj.strftime('%d de %B de %Y')
-            except ValueError:
-                pass
-            output.append(f"- **Entrada en vigor:** {vigor_date}")
+        if vigor_date:
+            output.append(f"- **Entrada en vigor:** {format_date_spanish(vigor_date)}")
 
         # Información del emisor
         department = metadata.get('departamento', {})
@@ -778,7 +790,15 @@ class LegislationTools:
         max_bloques = len(bloques) if full_text else min(5, len(bloques))
         for bloque in bloques[:max_bloques]:
             titulo = bloque.get('titulo', '')
-            contenido = bloque.get('contenido_html', bloque.get('texto', ''))
+            contenido = bloque.get('contenido_html', '')
+            if not contenido:
+                versiones = bloque.get('versiones') or bloque.get('version') or []
+                if isinstance(versiones, dict):
+                    versiones = [versiones]
+                if isinstance(versiones, list) and versiones:
+                    contenido = versiones[0].get('contenido_html', '')
+            if not contenido:
+                contenido = bloque.get('texto', '')
             if titulo:
                 output.append(f"\n### {titulo}")
             if contenido:
@@ -835,7 +855,7 @@ class LegislationTools:
         Obtiene un bloque específico del texto de una norma.
         
         Args:
-            arguments: Parámetros con law_id y block_id
+            arguments: Parámetros con law_id, block_id y opcionalmente date
             
         Returns:
             Lista de contenido con el bloque de texto
@@ -843,11 +863,19 @@ class LegislationTools:
         try:
             law_id = arguments['law_id']
             block_id = arguments['block_id']
+            target_date_raw = arguments.get('date')
 
             if not validate_boe_identifier(law_id):
                 raise ValueError(f"Identificador de norma inválido: {law_id}")
 
-            logger.info(f"Obteniendo bloque {block_id} de norma {law_id}")
+            target_date: Optional[str] = None
+            if target_date_raw:
+                target_date = format_date_for_api(target_date_raw)
+
+            logger.info(
+                f"Obteniendo bloque {block_id} de norma {law_id}"
+                + (f" a fecha {target_date}" if target_date else "")
+            )
 
             # Obtener el bloque específico
             response = await self.client.get_law_by_id(law_id, f'texto/bloque/{block_id}')
@@ -859,7 +887,9 @@ class LegislationTools:
                 )]
 
             block_data = response['data']
-            formatted_block = self._format_text_block(block_data, law_id, block_id)
+            formatted_block = self._format_text_block(
+                block_data, law_id, block_id, target_date=target_date
+            )
 
             return [TextContent(
                 type="text",
@@ -879,8 +909,14 @@ class LegislationTools:
                 text=f"Error interno: {str(e)}"
             )]
 
-    def _format_text_block(self, block_data: Dict[str, Any], law_id: str, block_id: str) -> str:
-        """Formatea un bloque de texto de una norma."""
+    def _format_text_block(
+        self,
+        block_data: Dict[str, Any],
+        law_id: str,
+        block_id: str,
+        target_date: Optional[str] = None,
+    ) -> str:
+        """Formatea un bloque de texto de una norma (actual o histórico en target_date)."""
         output = []
         
         # Información del bloque
@@ -900,30 +936,47 @@ class LegislationTools:
         if not versiones:
             return "No se encontró contenido para este bloque."
 
-        # Mostrar la versión más reciente
-        version_actual = versiones[0]
-        fecha_pub = version_actual.get('fecha_publicacion', '')
-        if fecha_pub and len(fecha_pub) == 8:
-            try:
-                date_obj = datetime.strptime(fecha_pub, '%Y%m%d')
-                fecha_pub = date_obj.strftime('%d/%m/%Y')
-            except ValueError:
-                pass
+        # Seleccionar versión actual o la vigente en target_date
+        if target_date:
+            version_seleccionada = self._get_active_version(versiones, target_date)
+            if version_seleccionada is None:
+                fechas_disponibles = sorted(
+                    v.get('fecha_vigencia') or v.get('fecha_publicacion', '')
+                    for v in versiones
+                    if v.get('fecha_vigencia') or v.get('fecha_publicacion')
+                )
+                primera = format_date_short(fechas_disponibles[0]) if fechas_disponibles else "desconocida"
+                return (
+                    f"# 📄 {titulo}\n"
+                    f"**Norma:** `{law_id}` | **Bloque:** `{block_id}`\n\n"
+                    f"⚠️ No existía ninguna versión vigente de este bloque el **{format_date_short(target_date)}** "
+                    f"(primera versión disponible desde {primera})."
+                )
+            fecha_vig = format_date_short(
+                version_seleccionada.get('fecha_vigencia')
+                or version_seleccionada.get('fecha_publicacion', '')
+            )
+            output.append(
+                f"**Versión vigente a {format_date_short(target_date)}** "
+                f"(en vigor desde {fecha_vig}, norma `{version_seleccionada.get('id_norma', 'N/A')}`):"
+            )
+        else:
+            version_seleccionada = versiones[0]
+            fecha_pub = format_date_short(version_seleccionada.get('fecha_publicacion', ''))
+            output.append(f"**Versión actual** (desde {fecha_pub}):")
 
-        output.append(f"**Versión actual** (desde {fecha_pub}):")
         output.append("")
 
         # Contenido HTML del bloque
-        contenido_html = version_actual.get('contenido_html', '')
+        contenido_html = version_seleccionada.get('contenido_html', '')
         if not contenido_html:
             # Buscar en elementos hijos del XML
-            for key, value in version_actual.items():
+            for key, value in version_seleccionada.items():
                 if isinstance(value, str) and len(value) > 50:
                     contenido_html = value
                     break
 
         if contenido_html:
-            # Limpiar HTML básico para mostrar texto legible
             clean_text = self._clean_html_content(contenido_html)
             output.append(clean_text)
         else:
@@ -934,48 +987,17 @@ class LegislationTools:
             output.append("")
             output.append("## 📅 Historial de versiones")
             for i, version in enumerate(versiones):
-                fecha = version.get('fecha_publicacion', 'N/A')
-                if fecha and len(fecha) == 8:
-                    try:
-                        date_obj = datetime.strptime(fecha, '%Y%m%d')
-                        fecha = date_obj.strftime('%d/%m/%Y')
-                    except ValueError:
-                        pass
-                
+                fecha = format_date_short(
+                    version.get('fecha_vigencia') or version.get('fecha_publicacion', 'N/A')
+                )
                 id_norma = version.get('id_norma', 'N/A')
                 output.append(f"{i + 1}. **{fecha}** - Norma modificadora: `{id_norma}`")
 
         return "\n".join(output)
 
     def _clean_html_content(self, html_content: str) -> str:
-        """Limpia contenido HTML para mostrar texto legible."""
-        import re
-        
-        # Remover tags HTML básicos pero mantener estructura
-        text = html_content
-        
-        # Convertir párrafos en saltos de línea
-        text = re.sub(r'</p>\s*<p[^>]*>', '\n\n', text)
-        text = re.sub(r'<p[^>]*>', '', text)
-        text = re.sub(r'</p>', '', text)
-        
-        # Convertir listas
-        text = re.sub(r'<li[^>]*>', '\n• ', text)
-        text = re.sub(r'</li>', '', text)
-        text = re.sub(r'</?[uo]l[^>]*>', '', text)
-        
-        # Mantener énfasis
-        text = re.sub(r'<strong[^>]*>(.*?)</strong>', r'**\1**', text)
-        text = re.sub(r'<em[^>]*>(.*?)</em>', r'*\1*', text)
-        
-        # Limpiar otros tags
-        text = re.sub(r'<[^>]+>', '', text)
-        
-        # Limpiar espacios extra
-        text = re.sub(r'\n\s*\n\s*\n', '\n\n', text)
-        text = text.strip()
-        
-        return text
+        """Limpia contenido HTML para mostrar texto Markdown legible."""
+        return clean_html_to_markdown(html_content)
 
     async def get_law_structure(self, arguments: Dict[str, Any]) -> List[TextContent]:
         """
@@ -1040,7 +1062,7 @@ class LegislationTools:
             return "No se encontró información de estructura."
 
         # Agrupar por tipo de bloque
-        tipos_bloques = {}
+        tipos_bloques: Dict[str, List[Dict[str, Any]]] = {}
         for bloque in bloques:
             block_id = bloque.get('id', 'N/A')
             titulo = bloque.get('titulo', 'Sin título')
@@ -1406,12 +1428,16 @@ class LegislationTools:
             output.append("## ✏️ Bloques modificados")
             for c in modified:
                 output.append(f"### `{c['unit_id']}` — {c['unit_title']}")
-                if c['old_text']:
-                    old_snippet = c['old_text'][:200] + ('…' if len(c['old_text']) > 200 else '')
-                    output.append(f"**Antes:** {old_snippet}")
-                if c['new_text']:
-                    new_snippet = c['new_text'][:200] + ('…' if len(c['new_text']) > 200 else '')
-                    output.append(f"**Después:** {new_snippet}")
+                diff_block = generate_unified_diff(
+                    c.get('old_text'),
+                    c.get('new_text'),
+                    from_label=f"Versión {from_date}",
+                    to_label=f"Versión {to_date}",
+                )
+                if diff_block:
+                    output.append(diff_block)
+                else:
+                    output.append("*(Cambio de metadatos o norma modificadora sin variación textual visible)*")
                 output.append("")
 
         if removed:

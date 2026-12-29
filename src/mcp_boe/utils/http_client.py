@@ -2,110 +2,232 @@
 Cliente HTTP para interactuar con la API del BOE.
 
 Este módulo proporciona una interfaz asíncrona y robusta para realizar
-peticiones a la API del Boletín Oficial del Estado.
+peticiones a la API del Boletín Oficial del Estado, con caché TTL en memoria,
+rate limiting opcional y reintentos con backoff exponencial + jitter.
 """
 
 import asyncio
-import logging
-from typing import Dict, Any, Optional, Union
+from collections import OrderedDict, deque
 from datetime import datetime
 import json
+import logging
+import random
+import re
+import time
+from typing import Any, Deque, Dict, Optional, Tuple
 
 import httpx
-from httpx import Response, RequestError, HTTPStatusError, TimeoutException
+from httpx import HTTPStatusError, RequestError, Response, TimeoutException
 
-from ..models.boe_models import APIResponse, APIError
+from ..models.boe_models import APIError, APIResponse
 
 logger = logging.getLogger(__name__)
+
+
+class _TTLCache:
+    """Caché en memoria con expiración TTL y límite máximo de entradas (LRU)."""
+
+    def __init__(self, max_size: int = 512) -> None:
+        self._max_size = max_size
+        self._store: OrderedDict[str, Tuple[float, Any]] = OrderedDict()
+
+    def get(self, key: str) -> Tuple[bool, Any]:
+        entry = self._store.get(key)
+        if entry is None:
+            return False, None
+        expires_at, value = entry
+        if time.monotonic() >= expires_at:
+            del self._store[key]
+            return False, None
+        self._store.move_to_end(key)
+        return True, value
+
+    def set(self, key: str, value: Any, ttl: float) -> None:
+        if ttl <= 0:
+            return
+        expires_at = time.monotonic() + ttl
+        self._store[key] = (expires_at, value)
+        self._store.move_to_end(key)
+        while len(self._store) > self._max_size:
+            self._store.popitem(last=False)
+
+    def clear(self) -> None:
+        self._store.clear()
+
+    def __len__(self) -> int:
+        return len(self._store)
+
+
+class _RateLimiter:
+    """Limitador de tasa por ventana deslizante compatible con asyncio."""
+
+    def __init__(self, max_requests: int, window_seconds: float) -> None:
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self._timestamps: Deque[float] = deque()
+        self._lock = asyncio.Lock()
+
+    async def acquire(self) -> None:
+        if self.max_requests <= 0 or self.window_seconds <= 0:
+            return
+
+        while True:
+            wait_time = 0.0
+            async with self._lock:
+                now = time.monotonic()
+                while self._timestamps and now - self._timestamps[0] >= self.window_seconds:
+                    self._timestamps.popleft()
+
+                if len(self._timestamps) < self.max_requests:
+                    self._timestamps.append(now)
+                    return
+
+                wait_time = self.window_seconds - (now - self._timestamps[0])
+
+            if wait_time > 0:
+                logger.debug(f"Rate limit alcanzado, esperando {wait_time:.2f}s")
+                await asyncio.sleep(wait_time)
+
+
+def _escape_lucene_phrase(value: str) -> str:
+    """Escapa barras invertidas y comillas dobles dentro de una frase Lucene."""
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _sanitize_lucene_word(word: str) -> str:
+    """Escapa caracteres especiales Lucene en una palabra individual."""
+    # Escapar caracteres de sintaxis Lucene si aparecen dentro de un término suelto
+    return re.sub(r'([+\-&|!(){}\[\]^"~*?:\\/])', r"\\\1", word)
 
 
 class BOEHTTPClient:
     """
     Cliente HTTP asíncrono para la API del BOE.
-    
+
     Maneja automáticamente:
-    - Reintentos en caso de error
-    - Timeouts configurables
-    - Headers apropiados
-    - Logging de peticiones
-    - Parseo de respuestas XML/JSON
+    - Reintentos con backoff exponencial y jitter (red, 5xx y 429)
+    - Caché TTL en memoria opcional para reducir peticiones repetidas
+    - Rate limiting configurable para respetar la API pública del BOE
+    - Timeouts configurables y cabeceras apropiadas
+    - Parseo y normalización de respuestas XML/JSON
     """
 
     # URLs base de la API del BOE
     BASE_URL = "https://www.boe.es/datosabiertos/api"
-    
+
     # Endpoints específicos
     ENDPOINTS = {
-        'legislation': '/legislacion-consolidada',
-        'boe_summary': '/boe/sumario',
-        'borme_summary': '/borme/sumario',
-        'auxiliary': '/datos-auxiliares'
+        "legislation": "/legislacion-consolidada",
+        "boe_summary": "/boe/sumario",
+        "borme_summary": "/borme/sumario",
+        "auxiliary": "/datos-auxiliares",
     }
-    
+
     # Configuración por defecto
     DEFAULT_TIMEOUT = 30.0
     DEFAULT_MAX_RETRIES = 3
     DEFAULT_RETRY_DELAY = 1.0
+
+    # TTLs de caché (en segundos)
+    TTL_AUXILIARY = 86_400.0        # 24 horas (tablas de códigos casi estáticas)
+    TTL_LAW_DATA = 1_800.0          # 30 minutos (metadatos, texto XML, bloques)
+    TTL_HISTORICAL_SUMMARY = 86_400.0  # 24 horas (sumarios pasados son inmutables)
+    TTL_TODAY_SUMMARY = 600.0       # 10 minutos (sumario del día en curso)
+    TTL_SEARCH = 300.0              # 5 minutos (búsquedas)
 
     def __init__(
         self,
         timeout: float = DEFAULT_TIMEOUT,
         max_retries: int = DEFAULT_MAX_RETRIES,
         retry_delay: float = DEFAULT_RETRY_DELAY,
-        user_agent: Optional[str] = None
-    ):
+        user_agent: Optional[str] = None,
+        enable_cache: bool = True,
+        cache_max_size: int = 512,
+        rate_limit_requests: Optional[int] = None,
+        rate_limit_window: float = 60.0,
+    ) -> None:
         """
         Inicializa el cliente HTTP.
-        
+
         Args:
             timeout: Timeout en segundos para las peticiones
             max_retries: Número máximo de reintentos
-            retry_delay: Delay entre reintentos en segundos
+            retry_delay: Delay base entre reintentos en segundos
             user_agent: User-Agent personalizado
+            enable_cache: Activar caché TTL en memoria (default: True)
+            cache_max_size: Número máximo de entradas cacheadas
+            rate_limit_requests: Máximo de peticiones por ventana (None o 0 = sin límite)
+            rate_limit_window: Duración de la ventana de rate limit en segundos
         """
         self.timeout = timeout
         self.max_retries = max_retries
         self.retry_delay = retry_delay
-        
+        self.enable_cache = enable_cache
+
         # Headers por defecto
         self.default_headers = {
-            'User-Agent': user_agent or self._get_default_user_agent(),
-            'Accept': 'application/json',  # Por defecto JSON
-            'Accept-Charset': 'utf-8',
-            'Accept-Encoding': 'gzip, deflate',
+            "User-Agent": user_agent or self._get_default_user_agent(),
+            "Accept": "application/json",  # Por defecto JSON
+            "Accept-Charset": "utf-8",
+            "Accept-Encoding": "gzip, deflate",
         }
-        
+
+        # Caché y limitador de tasa
+        self._cache = _TTLCache(max_size=cache_max_size)
+        self._rate_limiter: Optional[_RateLimiter] = (
+            _RateLimiter(rate_limit_requests, rate_limit_window)
+            if rate_limit_requests and rate_limit_requests > 0
+            else None
+        )
+
         # Cliente HTTP reutilizable
         self._client: Optional[httpx.AsyncClient] = None
-        
+
     def _get_default_user_agent(self) -> str:
         """Genera un User-Agent por defecto."""
         return "MCP-BOE/0.1.0 (https://github.com/ComputingVictor/MCP-BOE)"
 
-    async def __aenter__(self):
+    def clear_cache(self) -> None:
+        """Vacía la caché en memoria del cliente."""
+        self._cache.clear()
+
+    async def __aenter__(self) -> "BOEHTTPClient":
         """Entrada del context manager."""
         await self._ensure_client()
         return self
 
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         """Salida del context manager."""
         await self.close()
 
-    async def _ensure_client(self):
+    async def _ensure_client(self) -> None:
         """Asegura que el cliente HTTP esté inicializado."""
         if self._client is None:
             self._client = httpx.AsyncClient(
                 timeout=httpx.Timeout(self.timeout),
                 headers=self.default_headers,
                 follow_redirects=True,
-                limits=httpx.Limits(max_keepalive_connections=5, max_connections=10)
+                limits=httpx.Limits(max_keepalive_connections=5, max_connections=10),
             )
 
-    async def close(self):
+    async def close(self) -> None:
         """Cierra el cliente HTTP."""
         if self._client:
             await self._client.aclose()
             self._client = None
+
+    def _compute_backoff(self, attempt: int, retry_after: Optional[str] = None) -> float:
+        """Calcula la espera con Retry-After o backoff exponencial + jitter."""
+        if retry_after:
+            try:
+                parsed = float(retry_after)
+                if parsed >= 0:
+                    return min(parsed, 15.0)
+            except ValueError:
+                pass
+        base = self.retry_delay * (2**attempt)
+        jitter = random.uniform(0.0, self.retry_delay * 0.5)
+        return float(base + jitter)
 
     async def _make_request(
         self,
@@ -113,66 +235,61 @@ class BOEHTTPClient:
         url: str,
         params: Optional[Dict[str, Any]] = None,
         headers: Optional[Dict[str, str]] = None,
-        **kwargs
+        **kwargs: Any,
     ) -> Response:
         """
-        Realiza una petición HTTP con reintentos.
-        
-        Args:
-            method: Método HTTP (GET, POST, etc.)
-            url: URL completa
-            params: Parámetros de query string
-            headers: Headers adicionales
-            **kwargs: Argumentos adicionales para httpx
-            
-        Returns:
-            Response de httpx
-            
-        Raises:
-            APIError: Si la petición falla después de todos los reintentos
+        Realiza una petición HTTP con reintentos y rate limiting opcional.
+
+        Reintenta ante errores de red, timeouts, HTTP 429 y errores 5xx.
         """
         await self._ensure_client()
-        
-        # Combinar headers
+        assert self._client is not None
+
         request_headers = self.default_headers.copy()
         if headers:
             request_headers.update(headers)
-        
-        last_exception = None
-        
+
+        last_exception: Optional[Exception] = None
+
         for attempt in range(self.max_retries + 1):
+            if self._rate_limiter is not None:
+                await self._rate_limiter.acquire()
+
             try:
                 logger.debug(f"Intento {attempt + 1}/{self.max_retries + 1}: {method} {url}")
-                
+
                 response = await self._client.request(
                     method=method,
                     url=url,
                     params=params,
                     headers=request_headers,
-                    **kwargs
+                    **kwargs,
                 )
-                
-                # Log de la respuesta
+
                 logger.debug(f"Respuesta: {response.status_code} para {url}")
-                
-                # Si la respuesta es exitosa, la devolvemos
+
                 response.raise_for_status()
                 return response
-                
+
             except (RequestError, TimeoutException) as e:
                 last_exception = e
                 logger.warning(f"Error de red en intento {attempt + 1}: {e}")
-                
+
                 if attempt < self.max_retries:
-                    await asyncio.sleep(self.retry_delay * (attempt + 1))
-                    
+                    await asyncio.sleep(self._compute_backoff(attempt))
+
             except HTTPStatusError as e:
                 status_code = e.response.status_code
-                # Reintentar en errores de servidor (5xx), no en errores de cliente (4xx)
-                if status_code >= 500 and attempt < self.max_retries:
+                # Reintentar en 429 (Too Many Requests) y errores de servidor (5xx)
+                if (status_code == 429 or status_code >= 500) and attempt < self.max_retries:
                     last_exception = e
-                    logger.warning(f"Error de servidor {status_code} en intento {attempt + 1}, reintentando...")
-                    await asyncio.sleep(self.retry_delay * (attempt + 1))
+                    retry_after = e.response.headers.get("Retry-After")
+                    delay = self._compute_backoff(attempt, retry_after=retry_after)
+                    logger.warning(
+                        f"Error HTTP {status_code} en intento {attempt + 1}, "
+                        f"reintentando en {delay:.2f}s..."
+                    )
+                    await asyncio.sleep(delay)
                     continue
                 logger.error(f"Error HTTP {status_code}: {e}")
                 raise APIError(
@@ -180,8 +297,7 @@ class BOEHTTPClient:
                     mensaje=f"Error HTTP {status_code}",
                     detalles=str(e),
                 )
-        
-        # Si llegamos aquí, fallaron todos los reintentos
+
         raise APIError(
             codigo=500,
             mensaje="Error de conexión después de varios reintentos",
@@ -192,60 +308,33 @@ class BOEHTTPClient:
         self,
         endpoint: str,
         params: Optional[Dict[str, Any]] = None,
-        accept_format: str = "application/json"
+        accept_format: str = "application/json",
     ) -> Dict[str, Any]:
-        """
-        Realiza una petición GET a la API del BOE.
-        
-        Args:
-            endpoint: Endpoint de la API (relativo a BASE_URL)
-            params: Parámetros de query string
-            accept_format: Formato de respuesta deseado
-            
-        Returns:
-            Datos de la respuesta parseados
-            
-        Raises:
-            APIError: Si hay error en la petición o parseo
-        """
+        """Realiza una petición GET a la API del BOE."""
         url = f"{self.BASE_URL}{endpoint}"
-        
-        headers = {
-            'Accept': accept_format
-        }
-        
+        headers = {"Accept": accept_format}
+
         response = await self._make_request(
             method="GET",
             url=url,
             params=params,
-            headers=headers
+            headers=headers,
         )
-        
+
         return await self._parse_response(response, accept_format)
 
     async def _parse_response(
-        self, 
-        response: Response, 
-        accept_format: str
+        self,
+        response: Response,
+        accept_format: str,
     ) -> Dict[str, Any]:
-        """
-        Parsea la respuesta según el formato solicitado.
-        
-        Args:
-            response: Respuesta HTTP
-            accept_format: Formato esperado
-            
-        Returns:
-            Datos parseados
-            
-        Raises:
-            APIError: Si hay error en el parseo
-        """
+        """Parsea la respuesta según el formato solicitado."""
         content = response.text
 
         if accept_format == "application/json":
             try:
-                return json.loads(content)
+                parsed: Dict[str, Any] = json.loads(content)
+                return parsed
             except json.JSONDecodeError as e:
                 raise APIError(
                     codigo=500,
@@ -255,9 +344,11 @@ class BOEHTTPClient:
 
         elif accept_format == "application/xml":
             from lxml import etree
+
             try:
-                root = etree.fromstring(content.encode('utf-8'))
-                return self._xml_to_dict(root)
+                root = etree.fromstring(content.encode("utf-8"))
+                xml_data = self._xml_to_dict(root)
+                return xml_data if isinstance(xml_data, dict) else {"data": xml_data}
             except etree.XMLSyntaxError as e:
                 raise APIError(
                     codigo=500,
@@ -271,46 +362,40 @@ class BOEHTTPClient:
                 mensaje=f"Formato no soportado: {accept_format}",
             )
 
-    def _xml_to_dict(self, element) -> Dict[str, Any]:
-        """
-        Convierte un elemento XML a diccionario.
-        
-        Maneja los atributos del XML y estructura jerárquica.
-        """
-        result = {}
-        
-        # Añadir atributos
+    def _xml_to_dict(self, element: Any) -> Any:
+        """Convierte un elemento XML a diccionario."""
+        result: Dict[str, Any] = {}
+
         if element.attrib:
             for key, value in element.attrib.items():
-                # Los atributos se distinguen con @
                 result[f"@{key}"] = value
-        
-        # Procesar elementos hijos
+
         children = list(element)
         if children:
-            child_dict = {}
+            child_dict: Dict[str, Any] = {}
             for child in children:
                 child_data = self._xml_to_dict(child)
                 tag = child.tag
-                
+
                 if tag in child_dict:
-                    # Si ya existe, convertir a lista
                     if not isinstance(child_dict[tag], list):
                         child_dict[tag] = [child_dict[tag]]
                     child_dict[tag].append(child_data)
                 else:
                     child_dict[tag] = child_data
-            
+
             if element.text and element.text.strip():
-                # Si tiene texto e hijos, el texto va en 'text'
-                child_dict['text'] = element.text.strip()
-            
+                child_dict["text"] = element.text.strip()
+
             result.update(child_dict)
-        else:
-            # Solo texto
-            result = element.text.strip() if element.text else ""
-        
-        return result
+            return result
+
+        if result:
+            if element.text and element.text.strip():
+                result["text"] = element.text.strip()
+            return result
+
+        return element.text.strip() if element.text else ""
 
     # ========================================================================
     # MÉTODOS ESPECÍFICOS PARA CADA ENDPOINT
@@ -323,76 +408,70 @@ class BOEHTTPClient:
         to_date: Optional[str] = None,
         offset: int = 0,
         limit: int = 50,
-        **kwargs
+        **kwargs: Any,
     ) -> Dict[str, Any]:
-        """
-        Busca en la legislación consolidada.
-        
-        Args:
-            query: Consulta de búsqueda JSON
-            from_date: Fecha inicio (AAAAMMDD)
-            to_date: Fecha fin (AAAAMMDD)
-            offset: Primer resultado
-            limit: Número máximo de resultados
-            **kwargs: Parámetros adicionales
-            
-        Returns:
-            Resultados de la búsqueda
-        """
-        params = {
-            'offset': offset,
-            'limit': limit
+        """Busca en la legislación consolidada."""
+        params: Dict[str, Any] = {
+            "offset": offset,
+            "limit": limit,
         }
-        
+
         if query:
-            params['query'] = query
+            params["query"] = query
         if from_date:
-            params['from'] = from_date
+            params["from"] = from_date
         if to_date:
-            params['to'] = to_date
-            
-        # Añadir parámetros adicionales
+            params["to"] = to_date
+
         params.update(kwargs)
-        
-        return await self.get(
-            endpoint=self.ENDPOINTS['legislation'],
-            params=params
+
+        cache_key = f"search:{json.dumps(params, sort_keys=True, default=str)}"
+        if self.enable_cache:
+            hit, cached = self._cache.get(cache_key)
+            if hit:
+                return cached
+
+        result = await self.get(
+            endpoint=self.ENDPOINTS["legislation"],
+            params=params,
         )
+        if self.enable_cache:
+            self._cache.set(cache_key, result, self.TTL_SEARCH)
+        return result
 
     async def get_law_by_id(
         self,
         law_id: str,
-        section: Optional[str] = None
+        section: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """
-        Obtiene una norma específica por su ID.
-        
-        Args:
-            law_id: Identificador de la norma (ej: BOE-A-2015-10566)
-            section: Sección específica (metadatos, analisis, texto, etc.)
-            
-        Returns:
-            Datos de la norma
-        """
+        """Obtiene una norma específica por su ID."""
+        cache_key = f"law:{law_id}:{section or ''}"
+        if self.enable_cache:
+            hit, cached = self._cache.get(cache_key)
+            if hit:
+                return cached
+
         endpoint = f"{self.ENDPOINTS['legislation']}/id/{law_id}"
 
         if section:
             endpoint += f"/{section}"
 
         # /texto y /texto/bloque/<id> solo funcionan con XML; el resto responde JSON
-        if section == 'texto':
-            return await self._get_law_texto(endpoint)
-        if section and section.startswith('texto/bloque/'):
-            return await self._get_law_bloque(endpoint)
+        if section == "texto":
+            result = await self._get_law_texto(endpoint)
+        elif section and section.startswith("texto/bloque/"):
+            result = await self._get_law_bloque(endpoint)
+        else:
+            response = await self.get(endpoint=endpoint)
+            # La API devuelve data como lista con un elemento; normalizamos a dict
+            # para que todos los tools puedan hacer response['data'].get(...) sin cambios.
+            if isinstance(response.get("data"), list) and response["data"]:
+                response = {**response, "data": response["data"][0]}
+            result = response
 
-        response = await self.get(endpoint=endpoint)
-
-        # La API devuelve data como lista con un elemento; normalizamos a dict
-        # para que todos los tools puedan hacer response['data'].get(...) sin cambios.
-        if isinstance(response.get('data'), list) and response['data']:
-            response = {**response, 'data': response['data'][0]}
-
-        return response
+        if self.enable_cache:
+            self._cache.set(cache_key, result, self.TTL_LAW_DATA)
+        return result
 
     async def _get_law_texto(self, endpoint: str) -> Dict[str, Any]:
         """Obtiene y normaliza el texto de una norma desde XML.
@@ -421,57 +500,54 @@ class BOEHTTPClient:
             bloque_id = bloque_el.get("id", "")
             bloque_tipo = bloque_el.get("tipo", "")
 
-            # En el XML del BOE el título es un ATRIBUTO del bloque
-            # (<bloque id="a194" tipo="precepto" titulo="Artículo 194">), no un
-            # hijo: buscarlo con find() devolvía siempre None y los títulos
-            # salían vacíos en la búsqueda y en la comparación de versiones.
             titulo = (bloque_el.get("titulo") or "").strip()
             if not titulo:
                 titulo_el = bloque_el.find("titulo")
-                titulo = titulo_el.text.strip() if titulo_el is not None and titulo_el.text else ""
+                titulo = (
+                    titulo_el.text.strip()
+                    if titulo_el is not None and titulo_el.text
+                    else ""
+                )
 
             versiones = []
             for ver_el in bloque_el.findall("version"):
-                # Reconstruir contenido HTML concatenando todos los hijos
                 partes_html = []
                 for child in ver_el:
                     try:
-                        partes_html.append(etree.tostring(child, encoding="unicode", with_tail=True))
+                        partes_html.append(
+                            etree.tostring(child, encoding="unicode", with_tail=True)
+                        )
                     except Exception:
                         pass
                 contenido_html = "".join(partes_html)
-                versiones.append({
-                    "id_norma": ver_el.get("id_norma", ""),
-                    "fecha_publicacion": ver_el.get("fecha_publicacion", ""),
-                    "fecha_vigencia": ver_el.get("fecha_vigencia", ""),
-                    "contenido_html": contenido_html,
-                })
+                versiones.append(
+                    {
+                        "id_norma": ver_el.get("id_norma", ""),
+                        "fecha_publicacion": ver_el.get("fecha_publicacion", ""),
+                        "fecha_vigencia": ver_el.get("fecha_vigencia", ""),
+                        "contenido_html": contenido_html,
+                    }
+                )
 
-            # El BOE emite las versiones de más antigua a más reciente, pero los
-            # consumidores que no filtran por fecha (search_law_articles) leen
-            # versiones[0]. Sin este orden buscarían sobre el texto ORIGINAL y
-            # ya derogado. compare_law_versions no se ve afectado: elige versión
-            # por fecha con _get_active_version, que ordena por su cuenta.
+            # Más reciente primero para consumidores que leen versiones[0]
             versiones.sort(
                 key=lambda v: v.get("fecha_vigencia") or v.get("fecha_publicacion") or "",
                 reverse=True,
             )
 
-            bloques.append({
-                "id": bloque_id,
-                "tipo": bloque_tipo,
-                "titulo": titulo,
-                "versiones": versiones,
-            })
+            bloques.append(
+                {
+                    "id": bloque_id,
+                    "tipo": bloque_tipo,
+                    "titulo": titulo,
+                    "versiones": versiones,
+                }
+            )
 
         return {"data": {"texto": bloques}}
 
     async def _get_law_bloque(self, endpoint: str) -> Dict[str, Any]:
         """Obtiene un bloque suelto (/texto/bloque/<id>) desde XML.
-
-        Igual que /texto, este endpoint rechaza application/json con
-        "No soportado ningún mime type de la cabecera Accept". Se normaliza al
-        formato que espera _format_text_block: data.bloque{titulo, tipo, version[]}.
 
         Las versiones se devuelven de más reciente a más antigua, porque el
         formateador toma version[0] como "versión actual".
@@ -501,84 +577,95 @@ class BOEHTTPClient:
             partes_html = []
             for child in ver_el:
                 try:
-                    partes_html.append(etree.tostring(child, encoding="unicode", with_tail=True))
+                    partes_html.append(
+                        etree.tostring(child, encoding="unicode", with_tail=True)
+                    )
                 except Exception:
                     pass
-            versiones.append({
-                "id_norma": ver_el.get("id_norma", ""),
-                "fecha_publicacion": ver_el.get("fecha_publicacion", ""),
-                "fecha_vigencia": ver_el.get("fecha_vigencia", ""),
-                "contenido_html": "".join(partes_html),
-            })
+            versiones.append(
+                {
+                    "id_norma": ver_el.get("id_norma", ""),
+                    "fecha_publicacion": ver_el.get("fecha_publicacion", ""),
+                    "fecha_vigencia": ver_el.get("fecha_vigencia", ""),
+                    "contenido_html": "".join(partes_html),
+                }
+            )
 
         versiones.sort(
             key=lambda v: v.get("fecha_vigencia") or v.get("fecha_publicacion") or "",
             reverse=True,
         )
 
-        return {"data": {"bloque": {
-            "id": bloque_el.get("id", ""),
-            "tipo": bloque_el.get("tipo", ""),
-            "titulo": bloque_el.get("titulo", ""),
-            "version": versiones,
-        }}}
+        return {
+            "data": {
+                "bloque": {
+                    "id": bloque_el.get("id", ""),
+                    "tipo": bloque_el.get("tipo", ""),
+                    "titulo": bloque_el.get("titulo", ""),
+                    "version": versiones,
+                }
+            }
+        }
 
-    async def get_boe_summary(
-        self,
-        date: str
-    ) -> Dict[str, Any]:
-        """
-        Obtiene el sumario del BOE para una fecha.
-        
-        Args:
-            date: Fecha en formato AAAAMMDD
-            
-        Returns:
-            Sumario del BOE
-        """
+    def _summary_ttl(self, date: str) -> float:
+        """TTL más largo para fechas pasadas (inmutables) que para hoy."""
+        today_str = datetime.now().strftime("%Y%m%d")
+        return self.TTL_HISTORICAL_SUMMARY if date < today_str else self.TTL_TODAY_SUMMARY
+
+    async def get_boe_summary(self, date: str) -> Dict[str, Any]:
+        """Obtiene el sumario del BOE para una fecha (AAAAMMDD)."""
+        cache_key = f"boe_summary:{date}"
+        if self.enable_cache:
+            hit, cached = self._cache.get(cache_key)
+            if hit:
+                return cached
+
         endpoint = f"{self.ENDPOINTS['boe_summary']}/{date}"
-        return await self.get(endpoint=endpoint)
+        result = await self.get(endpoint=endpoint)
+        if self.enable_cache:
+            self._cache.set(cache_key, result, self._summary_ttl(date))
+        return result
 
-    async def get_borme_summary(
-        self,
-        date: str
-    ) -> Dict[str, Any]:
-        """
-        Obtiene el sumario del BORME para una fecha.
-        
-        Args:
-            date: Fecha en formato AAAAMMDD
-            
-        Returns:
-            Sumario del BORME
-        """
+    async def get_borme_summary(self, date: str) -> Dict[str, Any]:
+        """Obtiene el sumario del BORME para una fecha (AAAAMMDD)."""
+        cache_key = f"borme_summary:{date}"
+        if self.enable_cache:
+            hit, cached = self._cache.get(cache_key)
+            if hit:
+                return cached
+
         endpoint = f"{self.ENDPOINTS['borme_summary']}/{date}"
-        return await self.get(endpoint=endpoint)
+        result = await self.get(endpoint=endpoint)
+        if self.enable_cache:
+            self._cache.set(cache_key, result, self._summary_ttl(date))
+        return result
 
-    async def get_auxiliary_table(
-        self,
-        table_name: str
-    ) -> Dict[str, Any]:
-        """
-        Obtiene una tabla auxiliar.
-        
-        Args:
-            table_name: Nombre de la tabla (departamentos, rangos, etc.)
-            
-        Returns:
-            Datos de la tabla auxiliar normalizados
-        """
+    async def get_auxiliary_table(self, table_name: str) -> Dict[str, Any]:
+        """Obtiene una tabla auxiliar normalizada."""
+        cache_key = f"aux:{table_name}"
+        if self.enable_cache:
+            hit, cached = self._cache.get(cache_key)
+            if hit:
+                return cached
+
         endpoint = f"{self.ENDPOINTS['auxiliary']}/{table_name}"
         raw_data = await self.get(endpoint=endpoint)
 
-        # Si es un diccionario plano (formato JSON de la API del BOE: {codigo: descripcion}),
-        # lo normalizamos al esquema estructurado esperado por el resto del MCP.
+        result = self._normalize_auxiliary_table(table_name, raw_data)
+        if self.enable_cache:
+            self._cache.set(cache_key, result, self.TTL_AUXILIARY)
+        return result
+
+    def _normalize_auxiliary_table(
+        self, table_name: str, raw_data: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Normaliza los formatos JSON/XML de tablas auxiliares al esquema estándar."""
         if isinstance(raw_data, dict) and "data" not in raw_data:
             entradas = [
                 {
                     "codigo": str(k),
                     "descripcion": str(v).strip(),
-                    "activo": True
+                    "activo": True,
                 }
                 for k, v in raw_data.items()
             ]
@@ -587,18 +674,12 @@ class BOEHTTPClient:
                     "nombre": table_name,
                     "descripcion": f"Tabla de {table_name}",
                     "entradas": entradas,
-                    "total_entradas": len(entradas)
+                    "total_entradas": len(entradas),
                 }
             }
 
-        # Si es XML parseado, 'data' tendrá una clave 'item' que normalizamos a 'entradas'
         if isinstance(raw_data, dict) and "data" in raw_data:
             data_sec = raw_data["data"]
-            # la API JSON devuelve {"status":…, "data": {codigo: nombre}}.
-            # Upstream solo normalizaba el diccionario plano cuando venía SIN envoltorio
-            # "data", así que por esta rama `entradas` nunca se rellenaba y las 5 tablas
-            # auxiliares contestaban "No se encontraron …" con un 200 limpio. Verificado
-            # contra la API real el 2026-08-27.
             if (
                 isinstance(data_sec, dict)
                 and "item" not in data_sec
@@ -625,11 +706,13 @@ class BOEHTTPClient:
                 entradas = []
                 for item in items:
                     if isinstance(item, dict):
-                        entradas.append({
-                            "codigo": str(item.get("codigo", "")),
-                            "descripcion": str(item.get("descripcion", "")).strip(),
-                            "activo": item.get("activo", True) if "activo" in item else True
-                        })
+                        entradas.append(
+                            {
+                                "codigo": str(item.get("codigo", "")),
+                                "descripcion": str(item.get("descripcion", "")).strip(),
+                                "activo": item.get("activo", True) if "activo" in item else True,
+                            }
+                        )
                 data_sec["entradas"] = entradas
                 data_sec["total_entradas"] = len(entradas)
 
@@ -640,14 +723,8 @@ class BOEHTTPClient:
     # ========================================================================
 
     async def health_check(self) -> bool:
-        """
-        Verifica si la API del BOE está disponible.
-        
-        Returns:
-            True si la API responde correctamente
-        """
+        """Verifica si la API del BOE está disponible."""
         try:
-            # Hacemos una búsqueda mínima para verificar conectividad
             await self.search_legislation(limit=1)
             return True
         except APIError:
@@ -662,76 +739,51 @@ class BOEHTTPClient:
         matter: Optional[str] = None,
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
-        text_mode: str = "title_phrase"
+        text_mode: str = "title_phrase",
     ) -> str:
-        """
-        Construye una consulta de búsqueda estructurada.
-        
-        Args:
-            text: Búsqueda en texto completo
-            title: Búsqueda en título
-            department: Código de departamento
-            legal_range: Código de rango normativo
-            matter: Código de materia
-            date_from: Fecha desde
-            date_to: Fecha hasta
-            text_mode: cómo se busca `text` :
-                "title_phrase" — frase exacta en el título (por defecto, el que acierta)
-                "title_words"  — todas las palabras en el título, en cualquier orden
-                "fulltext"     — frase exacta en título O en el texto completo
-
-        Returns:
-            Query JSON para la API
-        """
+        """Construye una consulta de búsqueda estructurada para la API del BOE."""
         query_parts = []
 
         if text:
-            # el modo de búsqueda de texto es un parámetro, no una
-            # forma fija. La forma anterior, `(titulo:(t) OR texto:(t))` sin
-            # comillas, trocea la frase y hace un OR implícito laxísimo: medido contra
-            # la API real el 2026-08-27, «protección de datos» devolvía como primer
-            # resultado la Ley General de Subvenciones (matchea «datos» en su texto),
-            # y fallaba igual con «gases licuados del petróleo», que es el ejemplo que
-            # ponía el propio comentario de esta función. El BOE no reordena por
-            # relevancia, así que meter `texto:` en el OR ahoga los aciertos de título.
-            # Un resultado plausible y equivocado, sin error: quien pregunte por la
-            # LOPD se lleva una ley de subvenciones citada con aplomo.
             terms = text.strip()
+            escaped = _escape_lucene_phrase(terms)
             if text_mode == "fulltext":
-                query_parts.append(f'(titulo:"{terms}" OR texto:"{terms}")')
+                query_parts.append(f'(titulo:"{escaped}" OR texto:"{escaped}")')
             elif text_mode == "title_words":
-                words = " AND ".join(w for w in terms.split() if w)
-                query_parts.append(f'titulo:({words})')
+                words = " AND ".join(
+                    _sanitize_lucene_word(w) for w in terms.split() if w
+                )
+                query_parts.append(f"titulo:({words})")
             else:  # "title_phrase" — el escalón por defecto
-                query_parts.append(f'titulo:"{terms}"')
+                query_parts.append(f'titulo:"{escaped}"')
         if title:
-            # Búsqueda específica en título: usamos comillas para frase exacta
-            query_parts.append(f'titulo:"{title}"')
+            escaped_title = _escape_lucene_phrase(title.strip())
+            query_parts.append(f'titulo:"{escaped_title}"')
         if department:
-            query_parts.append(f'departamento@codigo:{department}')
+            query_parts.append(f"departamento@codigo:{department}")
         if legal_range:
-            query_parts.append(f'rango@codigo:{legal_range}')
+            query_parts.append(f"rango@codigo:{legal_range}")
         if matter:
-            query_parts.append(f'materia@codigo:{matter}')
+            query_parts.append(f"materia@codigo:{matter}")
 
         query_string = " AND ".join(query_parts) if query_parts else ""
-        
-        query_json = {
+
+        query_json: Dict[str, Any] = {
             "query": {
-                "query_string": {"query": query_string}
+                "query_string": {"query": query_string},
             }
         }
-        
+
         if date_from or date_to:
-            date_range = {}
+            date_range: Dict[str, str] = {}
             if date_from:
                 date_range["gte"] = date_from
             if date_to:
                 date_range["lte"] = date_to
             query_json["query"]["range"] = {
-                "fecha_publicacion": date_range
+                "fecha_publicacion": date_range,
             }
-        
+
         return json.dumps(query_json, ensure_ascii=False)
 
 
@@ -739,16 +791,9 @@ class BOEHTTPClient:
 # FUNCIÓN DE CONVENIENCIA
 # ============================================================================
 
-async def create_boe_client(**kwargs) -> BOEHTTPClient:
-    """
-    Crea y configura un cliente BOE.
-    
-    Args:
-        **kwargs: Argumentos para BOEHTTPClient
-        
-    Returns:
-        Cliente configurado y listo para usar
-    """
+
+async def create_boe_client(**kwargs: Any) -> BOEHTTPClient:
+    """Crea y configura un cliente BOE."""
     client = BOEHTTPClient(**kwargs)
     await client._ensure_client()
     return client
