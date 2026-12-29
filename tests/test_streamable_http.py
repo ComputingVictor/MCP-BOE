@@ -136,6 +136,22 @@ async def test_streamable_http_dns_rebinding_protection_when_allowed_hosts_set()
             assert ok.status_code == 200
 
 
+@pytest.mark.asyncio
+async def test_streamable_http_works_without_transport_security_settings(monkeypatch):
+    """Compatibilidad con mcp==1.8.x (sin TransportSecuritySettings)."""
+    import mcp_boe.http_server as http_mod
+
+    monkeypatch.setattr(http_mod, "TransportSecuritySettings", None)
+    app = http_mod.create_http_app(config=BOEMCPConfig())
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            resp = await client.get("/health")
+            assert resp.status_code == 200
+            assert resp.json() == {"status": "ok"}
+
+
 # ---------------------------------------------------------------------------
 # Parser de argumentos CLI
 # ---------------------------------------------------------------------------
