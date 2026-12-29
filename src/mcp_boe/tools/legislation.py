@@ -7,6 +7,7 @@ y obtener información sobre legislación española consolidada.
 
 import json
 import logging
+import re
 import unicodedata
 from typing import Dict, Any, List, Optional, Union
 from datetime import datetime
@@ -40,6 +41,40 @@ _ARTICLE_TIPOS = frozenset({'precepto', 'parte_dispositiva'})
 MAX_FULL_TEXT_CHARS = 60_000
 MAX_DIFF_OUTPUT_CHARS = 40_000
 DEFAULT_MAX_DIFF_CHANGES = 25
+
+# Alias jurídicos frecuentes en lenguaje natural -> denominación oficial en el BOE
+_LEGAL_ALIASES: Dict[str, str] = {
+    "ce": "Constitución Española",
+    "constitucion": "Constitución Española",
+    "lopd": "Ley Orgánica 3/2018",
+    "lopdgdd": "Ley Orgánica 3/2018",
+    "ley del alquiler": "Arrendamientos Urbanos",
+    "ley de alquiler": "Arrendamientos Urbanos",
+    "lau": "Arrendamientos Urbanos",
+    "ley de autonomos": "Estatuto del trabajo autónomo",
+    "leta": "Estatuto del trabajo autónomo",
+    "lec": "Ley 1/2000",
+    "lecrim": "Enjuiciamiento Criminal",
+    "lpac": "Ley 39/2015",
+    "lrjsp": "Ley 40/2015",
+    "lcsp": "Ley 9/2017",
+    "ley de contratos": "Ley 9/2017",
+    "lph": "Propiedad Horizontal",
+    "lgss": "Real Decreto Legislativo 8/2015",
+    "et": "Real Decreto Legislativo 2/2015",
+    "irpf": "Ley 35/2006",
+    "iva": "Ley 37/1992",
+    "lgt": "Ley 58/2003",
+    "ljca": "Jurisdicción Contencioso-administrativa",
+    "ljs": "Jurisdicción Social",
+    "trlc": "Real Decreto Legislativo 1/2020",
+    "lsc": "Real Decreto Legislativo 1/2010",
+}
+
+_SEARCH_STOPWORDS = frozenset({
+    "de", "del", "la", "las", "el", "los", "y", "e", "o", "en", "por", "para",
+    "sobre", "con", "sin", "al", "a", "un", "una", "su", "sus",
+})
 
 
 class LegislationTools:
@@ -391,9 +426,22 @@ class LegislationTools:
             if to_date and not validate_date_format(to_date):
                 raise ValueError(f"Formato de fecha inválido: {to_date}")
 
+            # Resolver alias jurídicos coloquiales / siglas (p. ej. "ley del alquiler", "LOPD", "IRPF")
+            effective_query = query
+            alias_note = ""
+            if query and not title:
+                q_folded = self._fold_text(query)
+                mapped = _LEGAL_ALIASES.get(q_folded)
+                if mapped:
+                    effective_query = mapped
+                    alias_note = (
+                        f"> ℹ️ Búsqueda ampliada por denominación oficial en el BOE: "
+                        f"«{query}» → «{mapped}».\n\n"
+                    )
+
             # Construir query estructurada
             search_query = self.client.build_search_query(
-                text=query,
+                text=effective_query,
                 title=title,
                 department=department_code,
                 legal_range=legal_range_code,
@@ -407,12 +455,12 @@ class LegislationTools:
             # una ventana mayor de candidatos para reordenar por relevancia jurídica:
             # la API del BOE devuelve resultados sin ranking de relevancia (a menudo leyes
             # autonómicas, órdenes de modelos fiscales o leyes modificadoras primero).
-            rank_term = (title or query or "").strip()
+            rank_term = (title or effective_query or "").strip()
             should_rank = bool(rank_term) and offset == 0
             fetch_limit = min(max(limit * 5, 50), 100) if should_rank else limit
 
-            has_structured_query = any([query, title, department_code, legal_range_code, matter_code, from_date, to_date])
-            logger.info(f"Buscando legislación: query='{query}', limit={limit}")
+            has_structured_query = any([effective_query, title, department_code, legal_range_code, matter_code, from_date, to_date])
+            logger.info(f"Buscando legislación: query='{effective_query}', limit={limit}")
             
             response = await self.client.search_legislation(
                 query=search_query if has_structured_query else None,
@@ -427,20 +475,11 @@ class LegislationTools:
             if not include_derogated:
                 results = [r for r in results if r.get('vigencia_agotada') != 'S' and r.get('estatus_derogacion') != 'S']
 
-            fallback_note = ""
+            fallback_note = alias_note
 
-            # — Escalado de búsqueda ————————————————————————————————————
-            # El BOE no ordena por relevancia, así que buscar en el texto completo
-            # ahoga los aciertos de título. Se empieza por lo estrecho y solo se
-            # ensancha cuando no hay NADA, diciendo siempre en qué escalón se
-            # respondió — si el modelo no sabe que la búsqueda se ha ensanchado,
-            # presenta un resultado lejano como si fuera el que se pidió.
-            #   1. frase exacta en el título   (lo que la gente pide casi siempre)
-            #   2. todas las palabras en el título, en cualquier orden
-            #   3. frase exacta en el título O en el texto completo
-            async def _retry(mode: str):
+            async def _retry(mode: str, q_text: Optional[str] = None):
                 q = self.client.build_search_query(
-                    text=query,
+                    text=q_text if q_text is not None else effective_query,
                     department=department_code,
                     legal_range=legal_range_code,
                     matter=matter_code,
@@ -461,24 +500,69 @@ class LegislationTools:
                     ]
                 return found
 
-            if not results and query and not title:
-                if len(query.split()) > 1:
+            # Si el usuario busca "Ley de <Tema>" sin número (ej: "Ley de Enjuiciamiento Civil"),
+            # el título oficial en el BOE intercala número y fecha ("Ley 1/2000, de 7 de enero, de Enjuiciamiento Civil"),
+            # así que la frase exacta solo captura leyes modificadoras que la citan.
+            # Combinamos también la búsqueda por palabras del título para encontrar la ley principal.
+            if effective_query and not title and re.match(
+                r'^ley\s+(?:org[aá]nica\s+)?(?:de|del|de\s+l[ao]s?)\s+\D',
+                effective_query.strip(),
+                re.IGNORECASE,
+            ):
+                extra = await _retry("title_words")
+                seen_ids = {r.get("identificador") for r in results}
+                for item in extra:
+                    if item.get("identificador") not in seen_ids:
+                        results.append(item)
+                        seen_ids.add(item.get("identificador"))
+
+            if not results and effective_query and not title:
+                if len(effective_query.split()) > 1:
                     results = await _retry("title_words")
                     if results:
-                        fallback_note = (
-                            f"> ⚠️ **Ninguna norma se titula exactamente «{query}».**\n"
+                        fallback_note = alias_note + (
+                            f"> ⚠️ **Ninguna norma se titula exactamente «{effective_query}».**\n"
                             f"> Estos resultados llevan todas esas palabras en el título, "
                             f"pero en otro orden.\n\n"
                         )
                 if not results:
                     results = await _retry("fulltext")
                     if results:
-                        fallback_note = (
-                            f"> ⚠️ **Ninguna norma se TITULA «{query}».**\n"
+                        fallback_note = alias_note + (
+                            f"> ⚠️ **Ninguna norma se TITULA «{effective_query}».**\n"
                             f"> Estos resultados solo MENCIONAN esa expresión en su texto, así que "
                             f"pueden tratar de otra cosa. Comprueba el título antes de citarlos, y "
                             f"si buscas una norma concreta prueba con su denominación oficial.\n\n"
                         )
+
+                # Escalón 4 (consultas largas en lenguaje natural tipo "constitucion articulo 14 igualdad"
+                # o "estatuto de los trabajadores despido"): limpiar "artículo N" y buscar el núcleo del título.
+                if not results:
+                    cleaned_natural = re.sub(
+                        r'\bart(?:[ií]culo|\.)?\s*\d+[a-z]?\b',
+                        ' ',
+                        effective_query,
+                        flags=re.IGNORECASE,
+                    )
+                    tokens = [
+                        w for w in cleaned_natural.split()
+                        if self._fold_text(w) not in _SEARCH_STOPWORDS and len(w) > 2
+                    ]
+                    # Probar subconjuntos progresivos desde el inicio (ej. "constitucion", "estatuto trabajadores")
+                    for take in range(min(len(tokens), 3), 0, -1):
+                        sub_q = " ".join(tokens[:take])
+                        sub_mapped = _LEGAL_ALIASES.get(self._fold_text(sub_q), sub_q)
+                        sub_mode = "title_words" if len(sub_mapped.split()) > 1 else "title_phrase"
+                        results = await _retry(sub_mode, q_text=sub_mapped)
+                        if results:
+                            rank_term = sub_mapped
+                            fallback_note = (
+                                f"> ⚠️ **No se encontraron coincidencias exactas para «{query}».**\n"
+                                f"> Se amplió la búsqueda usando el núcleo «{sub_mapped}». "
+                                f"Usa `search_law_articles` o `get_law_text_block` sobre la norma encontrada "
+                                f"para localizar el artículo o tema concreto.\n\n"
+                            )
+                            break
 
             if should_rank and results:
                 results = self._rank_search_results(results, rank_term)[:limit]
@@ -555,6 +639,10 @@ class LegislationTools:
         modelos > jerarquía normativa (Constitución > Leyes > Reales Decretos > Órdenes).
         """
         q_fold = self._fold_text(query_text)
+        # Si la búsqueda es "ley de <tema>" sin número, extraer <tema> para evaluar
+        # correctamente coincidencia final y posición de fórmulas modificadoras.
+        m_ley_de = re.match(r'^ley\s+(?:organica\s+)?(?:de\s+l[ao]s?\s+|del\s+|de\s+)(\D.+)$', q_fold)
+        topic_fold = m_ley_de.group(1).strip() if m_ley_de else q_fold
         asks_modification = any(w in q_fold for w in ("modific", "modelo", "reforma", "derog"))
 
         ccaa_tokens = (
@@ -570,20 +658,22 @@ class LegislationTools:
             title_fold = self._fold_text(title_raw)
 
             # 1. Coincidencia exacta, inicio o cierre exacto del título
-            if title_fold == q_fold:
+            if title_fold == q_fold or title_fold == topic_fold:
                 score += 100
             elif title_fold.startswith(q_fold):
                 score += 40
-            elif q_fold and (
-                title_fold.endswith(f" {q_fold}")
-                or title_fold.endswith(f" del {q_fold}")
-                or title_fold.endswith(f" de {q_fold}")
-                or title_fold.endswith(f" de la {q_fold}")
-                or title_fold.endswith(f" de los {q_fold}")
-                or title_fold.endswith(f" por el {q_fold}")
+            elif topic_fold and (
+                title_fold.endswith(f" {topic_fold}")
+                or title_fold.endswith(f" del {topic_fold}")
+                or title_fold.endswith(f" de {topic_fold}")
+                or title_fold.endswith(f" de la {topic_fold}")
+                or title_fold.endswith(f" de los {topic_fold}")
+                or title_fold.endswith(f" por el {topic_fold}")
             ):
                 score += 35
             elif q_fold and q_fold in title_fold:
+                score += 15
+            elif topic_fold and topic_fold in title_fold:
                 score += 15
 
             # 2. Penalizar normas meramente modificadoras u órdenes de modelos fiscales
@@ -591,7 +681,7 @@ class LegislationTools:
             # (p. ej. "Ley ..., de modificación del Código Civil"), no cuando una ley principal
             # añade al final "... y de modificación parcial de otras leyes" (como la Ley 35/2006 del IRPF).
             if not asks_modification:
-                q_pos = title_fold.find(q_fold) if q_fold else -1
+                q_pos = title_fold.find(topic_fold) if topic_fold else -1
                 prefix = title_fold[:q_pos] if q_pos > 0 else title_fold
                 if any(
                     phrase in prefix

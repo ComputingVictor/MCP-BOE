@@ -343,3 +343,58 @@ def test_rank_search_results_prioritizes_foundational_state_laws():
     ranked = tools._rank_search_results(candidates, "constitucion espanola")
     assert ranked[0]["identificador"] == "BOE-A-1978-31229"
 
+
+@pytest.mark.asyncio
+async def test_search_resolves_colloquial_aliases_and_article_queries():
+    """Consultas naturales de LLMs ('ley del alquiler', 'constitucion articulo 14 igualdad')."""
+    client = BOEHTTPClient(enable_cache=False)
+    queries_seen = []
+
+    async def fake_search(query=None, from_date=None, to_date=None, offset=0, limit=50):
+        queries_seen.append(query or "")
+        if "Arrendamientos Urbanos" in (query or ""):
+            return {
+                "data": [
+                    {
+                        "identificador": "BOE-A-1994-26003",
+                        "titulo": "Ley 29/1994, de 24 de noviembre, de Arrendamientos Urbanos.",
+                        "ambito": {"codigo": "1", "texto": "Estatal"},
+                        "rango": {"codigo": "1300", "texto": "Ley"},
+                        "fecha_publicacion": "19941125",
+                        "vigencia_agotada": "N",
+                        "estatus_derogacion": "N",
+                    }
+                ]
+            }
+        if "Constitución" in (query or "") and "Española" in (query or ""):
+            return {
+                "data": [
+                    {
+                        "identificador": "BOE-A-1978-31229",
+                        "titulo": "Constitución Española.",
+                        "ambito": {"codigo": "1", "texto": "Estatal"},
+                        "rango": {"codigo": "1350", "texto": "Constitución"},
+                        "fecha_publicacion": "19781229",
+                        "vigencia_agotada": "N",
+                        "estatus_derogacion": "N",
+                    }
+                ]
+            }
+        return {"data": []}
+
+    client.search_legislation = AsyncMock(side_effect=fake_search)
+    tools = LegislationTools(client)
+
+    lau = (await tools.search_consolidated_legislation({"query": "ley del alquiler", "limit": 3}))[0].text
+    assert "BOE-A-1994-26003" in lau
+    assert "Arrendamientos Urbanos" in lau
+
+    ce = (
+        await tools.search_consolidated_legislation(
+            {"query": "constitucion articulo 14 igualdad", "limit": 3}
+        )
+    )[0].text
+    assert "BOE-A-1978-31229" in ce
+    assert "Constitución Española" in ce
+
+
