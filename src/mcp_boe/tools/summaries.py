@@ -15,6 +15,7 @@ from mcp.types import TextContent, Tool
 from ..utils.http_client import BOEHTTPClient, APIError
 from ..utils.formatting import (
     READ_ONLY_TOOL_ANNOTATIONS,
+    format_date_short,
     format_date_spanish,
     get_spanish_weekday,
 )
@@ -336,6 +337,14 @@ class SummaryTools:
             )]
 
         except APIError as e:
+            if e.codigo == 404:
+                return [TextContent(
+                    type="text",
+                    text=(
+                        f"No se publicó BOE el {format_date_short(date)} "
+                        "(domingo o festivo sin publicación). Prueba con un día laborable."
+                    ),
+                )]
             logger.error(f"Error de API obteniendo sumario BOE {date}: {e}")
             return [TextContent(
                 type="text",
@@ -392,47 +401,116 @@ class SummaryTools:
             
             output.append("")
 
-            # Procesar secciones (provincias en BORME)
+            # Procesar secciones del BORME
             secciones = diario.get('seccion', [])
             if not isinstance(secciones, list):
                 secciones = [secciones]
 
-            items_shown = 0
+            docs_shown = 0
             for seccion in secciones:
-                seccion_codigo = seccion.get('codigo', '')
-                seccion_nombre = seccion.get('nombre', f'Provincia {seccion_codigo}')
-                
-                # Aplicar filtro de provincia
-                if province_filter and seccion_codigo != province_filter:
-                    continue
+                seccion_codigo = str(seccion.get('codigo', ''))
+                seccion_nombre = seccion.get('nombre', f'Sección {seccion_codigo}')
 
-                section_items = []
+                section_lines: List[str] = []
+
+                # Caso 1 (Sección A — Empresarios. Actos inscritos):
+                # la API real del BOE devuelve `item` directamente bajo `seccion`,
+                # con el código de provincia de 2 dígitos al final de `identificador`
+                # (ej. BORME-A-2026-193-28 para Madrid) o en `titulo`.
+                direct_section_items = seccion.get('item', [])
+                if not isinstance(direct_section_items, list):
+                    direct_section_items = [direct_section_items] if direct_section_items else []
+
+                for item in direct_section_items:
+                    identificador = str(item.get('identificador', 'N/A'))
+                    titulo = item.get('titulo', 'Sin título')
+
+                    if province_filter:
+                        pf = province_filter.strip().lower()
+                        id_suffix = identificador.rsplit('-', 1)[-1].lower()
+                        if pf != id_suffix and pf not in titulo.lower() and pf != seccion_codigo.lower():
+                            continue
+
+                    total_docs += 1
+                    if docs_shown < max_items:
+                        section_lines.append(f"- **{titulo}**")
+                        section_lines.append(f"  - ID: `{identificador}`")
+                        if include_pdf_links:
+                            pdf_url, size_kb = _pdf_link(item.get('url_pdf'), item.get('size_kbytes'))
+                            if pdf_url:
+                                section_lines.append(f"  - PDF: [{size_kb} KB]({pdf_url})")
+                        html_url = item.get('url_html')
+                        if html_url:
+                            section_lines.append(f"  - HTML: {html_url}")
+                        section_lines.append("")
+                        docs_shown += 1
+
+                # Caso 2 (Sección C — Anuncios y avisos legales con `apartado`):
+                apartados = seccion.get('apartado', [])
+                if not isinstance(apartados, list):
+                    apartados = [apartados] if apartados else []
+
+                for apartado in apartados:
+                    ap_nombre = apartado.get('nombre', 'Anuncios')
+                    ap_items = apartado.get('item', [])
+                    if not isinstance(ap_items, list):
+                        ap_items = [ap_items] if ap_items else []
+                    ap_matched = []
+                    for item in ap_items:
+                        titulo = item.get('titulo', 'Sin título')
+                        identificador = str(item.get('identificador', 'N/A'))
+                        if province_filter:
+                            pf = province_filter.strip().lower()
+                            if pf not in titulo.lower() and pf != seccion_codigo.lower():
+                                continue
+                        ap_matched.append(item)
+
+                    total_docs += len(ap_matched)
+                    remaining = max(0, max_items - docs_shown)
+                    if ap_matched and remaining > 0:
+                        section_lines.append(f"### {ap_nombre}")
+                        section_lines.append("")
+                        for item in ap_matched[:remaining]:
+                            section_lines.append(f"- **{item.get('titulo', 'Sin título')}**")
+                            section_lines.append(f"  - ID: `{item.get('identificador', 'N/A')}`")
+                            if include_pdf_links:
+                                pdf_url, size_kb = _pdf_link(item.get('url_pdf'), item.get('size_kbytes'))
+                                if pdf_url:
+                                    section_lines.append(f"  - PDF: [{size_kb} KB]({pdf_url})")
+                            section_lines.append("")
+                            docs_shown += 1
+
+                # Caso 3 (estructura con `departamento`):
                 departamentos = seccion.get('departamento', [])
                 if not isinstance(departamentos, list):
-                    departamentos = [departamentos]
+                    departamentos = [departamentos] if departamentos else []
 
                 for departamento in departamentos:
-                    dept_codigo = departamento.get('codigo', '')
+                    dept_codigo = str(departamento.get('codigo', ''))
                     dept_nombre = departamento.get('nombre', f'Registro {dept_codigo}')
-                    
-                    # Procesar documentos del departamento (registro mercantil)
-                    dept_items = self._process_borme_department_items(
-                        departamento, 
-                        dept_nombre, 
-                        include_pdf_links
-                    )
-                    
-                    if dept_items and items_shown < max_items:
-                        section_items.extend(dept_items[:max_items - items_shown])
-                        items_shown += len(dept_items[:max_items - items_shown])
 
-                if section_items:
+                    if province_filter:
+                        pf = province_filter.strip().lower()
+                        if pf != seccion_codigo.lower() and pf != dept_codigo.lower() and pf not in dept_nombre.lower():
+                            continue
+
+                    remaining = max(0, max_items - docs_shown)
+                    dept_lines, dept_shown, dept_total = self._process_borme_department_items(
+                        departamento,
+                        dept_nombre,
+                        include_pdf_links,
+                        max_docs=remaining,
+                    )
+                    total_docs += dept_total
+                    if dept_lines:
+                        section_lines.extend(dept_lines)
+                        docs_shown += dept_shown
+
+                if section_lines:
                     output.append(f"## {seccion_nombre}")
                     output.append("")
-                    output.extend(section_items)
+                    output.extend(section_lines)
                     output.append("")
-
-                total_docs += len(section_items)
 
         if total_docs == 0:
             if province_filter:
@@ -441,9 +519,9 @@ class SummaryTools:
                 output.append("No se encontraron documentos en este BORME.")
         else:
             output.append("---")
-            output.append(f"**Total mostrado:** {min(total_docs, max_items)} documento(s)")
-            if total_docs > max_items:
-                output.append(f"*(Se omitieron {total_docs - max_items} documentos adicionales)*")
+            output.append(f"**Total mostrado:** {docs_shown} de {total_docs} documento(s)")
+            if total_docs > docs_shown:
+                output.append(f"*(Se omitieron {total_docs - docs_shown} documentos adicionales)*")
 
         return "\n".join(output)
 
@@ -451,25 +529,40 @@ class SummaryTools:
         self, 
         departamento: Dict[str, Any], 
         dept_nombre: str,
-        include_pdf_links: bool
-    ) -> List[str]:
-        """Procesa los documentos de un registro mercantil en BORME."""
-        items = []
-        
-        # Documentos del registro mercantil
+        include_pdf_links: bool,
+        max_docs: int = 100,
+    ) -> Tuple[List[str], int, int]:
+        """Procesa los documentos de un registro mercantil en BORME.
+
+        Devuelve (líneas_markdown, documentos_mostrados, documentos_totales).
+        """
+        items: List[str] = []
+
         direct_items = departamento.get('item', [])
         if not isinstance(direct_items, list):
             direct_items = [direct_items] if direct_items else []
 
-        if direct_items:
+        # También considerar epígrafes si existieran en BORME sección B/C
+        epigrafes = departamento.get('epigrafe', [])
+        if not isinstance(epigrafes, list):
+            epigrafes = [epigrafes] if epigrafes else []
+        for epigrafe in epigrafes:
+            epi_items = epigrafe.get('item', [])
+            if not isinstance(epi_items, list):
+                epi_items = [epi_items] if epi_items else []
+            direct_items.extend(epi_items)
+
+        total_in_dept = len(direct_items)
+        shown = 0
+
+        if direct_items and max_docs > 0:
             items.append(f"### {dept_nombre}")
             items.append("")
 
-            for item in direct_items:
+            for item in direct_items[:max_docs]:
                 titulo = item.get('titulo', 'Sin título')
                 identificador = item.get('identificador', 'N/A')
                 
-                # El BORME típicamente tiene información de empresas
                 items.append(f"- **{titulo}**")
                 items.append(f"  - ID: `{identificador}`")
                 
@@ -478,14 +571,14 @@ class SummaryTools:
                     if pdf_url:
                         items.append(f"  - PDF: [{size_kb} KB]({pdf_url})")
                 
-                # Información específica del BORME
                 html_url = item.get('url_html')
                 if html_url:
                     items.append(f"  - HTML: {html_url}")
                 
                 items.append("")
+                shown += 1
 
-        return items
+        return items, shown, total_in_dept
 
     async def search_recent_boe(self, arguments: Dict[str, Any]) -> List[TextContent]:
         """
@@ -930,7 +1023,7 @@ class SummaryTools:
             if not isinstance(secciones, list):
                 secciones = [secciones]
 
-            items_shown = 0
+            docs_shown = 0
             for seccion in secciones:
                 seccion_codigo = seccion.get('codigo', '')
                 seccion_nombre = seccion.get('nombre', f'Sección {seccion_codigo}')
@@ -939,7 +1032,7 @@ class SummaryTools:
                 if section_filter != 'all' and seccion_codigo != section_filter:
                     continue
 
-                section_items = []
+                section_lines: List[str] = []
                 departamentos = seccion.get('departamento', [])
                 if not isinstance(departamentos, list):
                     departamentos = [departamentos]
@@ -952,24 +1045,23 @@ class SummaryTools:
                     if department_filter and dept_codigo != department_filter:
                         continue
 
-                    # Procesar documentos del departamento
-                    dept_items = self._process_department_items(
+                    remaining = max(0, max_items - docs_shown)
+                    dept_lines, dept_shown, dept_total = self._process_department_items(
                         departamento, 
                         dept_nombre, 
-                        include_pdf_links
+                        include_pdf_links,
+                        max_docs=remaining,
                     )
-                    
-                    if dept_items and items_shown < max_items:
-                        section_items.extend(dept_items[:max_items - items_shown])
-                        items_shown += len(dept_items[:max_items - items_shown])
+                    total_docs += dept_total
+                    if dept_lines:
+                        section_lines.extend(dept_lines)
+                        docs_shown += dept_shown
 
-                if section_items:
+                if section_lines:
                     output.append(f"## {seccion_nombre}")
                     output.append("")
-                    output.extend(section_items)
+                    output.extend(section_lines)
                     output.append("")
-
-                total_docs += len(section_items)
 
         if total_docs == 0:
             if section_filter != 'all':
@@ -980,9 +1072,9 @@ class SummaryTools:
                 output.append("No se encontraron documentos en este BOE.")
         else:
             output.append("---")
-            output.append(f"**Total mostrado:** {min(total_docs, max_items)} documento(s)")
-            if total_docs > max_items:
-                output.append(f"*(Se omitieron {total_docs - max_items} documentos adicionales)*")
+            output.append(f"**Total mostrado:** {docs_shown} de {total_docs} documento(s)")
+            if total_docs > docs_shown:
+                output.append(f"*(Se omitieron {total_docs - docs_shown} documentos adicionales)*")
 
         return "\n".join(output)
 
@@ -990,10 +1082,14 @@ class SummaryTools:
         self, 
         departamento: Dict[str, Any], 
         dept_nombre: str,
-        include_pdf_links: bool
-    ) -> List[str]:
-        """Procesa los documentos de un departamento."""
-        items = []
+        include_pdf_links: bool,
+        max_docs: int = 100,
+    ) -> Tuple[List[str], int, int]:
+        """Procesa los documentos de un departamento.
+
+        Devuelve (líneas_markdown, documentos_mostrados, documentos_totales).
+        """
+        items: List[str] = []
         
         # Documentos directos del departamento
         direct_items = departamento.get('item', [])
@@ -1013,16 +1109,19 @@ class SummaryTools:
                 epi_items = [epi_items] if epi_items else []
             
             for item in epi_items:
-                item['_epigrafe'] = epigrafe_nombre
-                epigrafe_items.append(item)
+                item_copy = dict(item)
+                item_copy['_epigrafe'] = epigrafe_nombre
+                epigrafe_items.append(item_copy)
 
         all_items = direct_items + epigrafe_items
+        total_in_dept = len(all_items)
+        shown = 0
 
-        if all_items:
+        if all_items and max_docs > 0:
             items.append(f"### {dept_nombre}")
             items.append("")
 
-            for item in all_items:
+            for item in all_items[:max_docs]:
                 titulo = item.get('titulo', 'Sin título')
                 identificador = item.get('identificador', 'N/A')
                 epigrafe_name = item.get('_epigrafe')
@@ -1044,8 +1143,9 @@ class SummaryTools:
                         items.append(f"  - PDF: [{size_kb} KB{paginas}]({pdf_url})")
                 
                 items.append("")
+                shown += 1
 
-        return items
+        return items, shown, total_in_dept
 
     async def get_borme_summary(self, arguments: Dict[str, Any]) -> List[TextContent]:
         """
@@ -1093,6 +1193,14 @@ class SummaryTools:
             )]
 
         except APIError as e:
+            if e.codigo == 404:
+                return [TextContent(
+                    type="text",
+                    text=(
+                        f"No se publicó BORME el {format_date_short(date)} "
+                        "(fin de semana o festivo sin publicación). Prueba con un día laborable."
+                    ),
+                )]
             logger.error(f"Error de API obteniendo sumario BORME {date}: {e}")
             return [TextContent(
                 type="text",

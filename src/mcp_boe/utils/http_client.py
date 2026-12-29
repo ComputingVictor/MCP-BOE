@@ -456,11 +456,13 @@ class BOEHTTPClient:
         if section:
             endpoint += f"/{section}"
 
-        # /texto y /texto/bloque/<id> solo funcionan con XML; el resto responde JSON
+        # /texto, /texto/bloque/<id> y /metadata-eli solo funcionan con XML; el resto responde JSON
         if section == "texto":
             result = await self._get_law_texto(endpoint)
         elif section and section.startswith("texto/bloque/"):
             result = await self._get_law_bloque(endpoint)
+        elif section == "metadata-eli":
+            result = await self.get(endpoint=endpoint, accept_format="application/xml")
         else:
             response = await self.get(endpoint=endpoint)
             # La API devuelve data como lista con un elemento; normalizamos a dict
