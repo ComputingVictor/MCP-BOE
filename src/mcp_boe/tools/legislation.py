@@ -18,6 +18,7 @@ from ..utils.formatting import (
     clean_html_to_markdown,
     format_date_short,
     format_date_spanish,
+    format_timestamp_short,
     generate_unified_diff,
 )
 from ..models.boe_models import (
@@ -668,6 +669,10 @@ class LegislationTools:
         if vigor_date:
             output.append(f"- **Entrada en vigor:** {format_date_spanish(vigor_date)}")
 
+        act_date = metadata.get('fecha_actualizacion', '')
+        if act_date:
+            output.append(f"- **Última actualización consolidada:** {format_timestamp_short(str(act_date))}")
+
         # Información del emisor
         department = metadata.get('departamento', {})
         if isinstance(department, dict):
@@ -962,8 +967,17 @@ class LegislationTools:
             )
         else:
             version_seleccionada = versiones[0]
-            fecha_pub = format_date_short(version_seleccionada.get('fecha_publicacion', ''))
-            output.append(f"**Versión actual** (desde {fecha_pub}):")
+            raw_vig = version_seleccionada.get('fecha_vigencia', '')
+            raw_pub = version_seleccionada.get('fecha_publicacion', '')
+            id_norma_v = version_seleccionada.get('id_norma', '')
+            fecha_vig = format_date_short(raw_vig or raw_pub)
+            fecha_pub = format_date_short(raw_pub)
+            meta_parts = [f"en vigor desde {fecha_vig}"]
+            if raw_vig and raw_pub and raw_vig != raw_pub:
+                meta_parts.append(f"publicada el {fecha_pub}")
+            if id_norma_v:
+                meta_parts.append(f"norma `{id_norma_v}`")
+            output.append(f"**Versión actual** ({', '.join(meta_parts)}):")
 
         output.append("")
 
@@ -987,11 +1001,16 @@ class LegislationTools:
             output.append("")
             output.append("## 📅 Historial de versiones")
             for i, version in enumerate(versiones):
-                fecha = format_date_short(
-                    version.get('fecha_vigencia') or version.get('fecha_publicacion', 'N/A')
+                raw_v_vig = version.get('fecha_vigencia', '')
+                raw_v_pub = version.get('fecha_publicacion', '')
+                fecha = format_date_short(raw_v_vig or raw_v_pub or 'N/A')
+                pub_suffix = (
+                    f" (pub. {format_date_short(raw_v_pub)})"
+                    if raw_v_vig and raw_v_pub and raw_v_vig != raw_v_pub
+                    else ""
                 )
                 id_norma = version.get('id_norma', 'N/A')
-                output.append(f"{i + 1}. **{fecha}** - Norma modificadora: `{id_norma}`")
+                output.append(f"{i + 1}. **{fecha}**{pub_suffix} - Norma modificadora: `{id_norma}`")
 
         return "\n".join(output)
 

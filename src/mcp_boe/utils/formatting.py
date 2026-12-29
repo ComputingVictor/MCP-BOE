@@ -77,6 +77,18 @@ def format_date_short(date_str: str) -> str:
         return date_str
 
 
+def format_timestamp_short(ts: str) -> str:
+    """Formatea timestamps del BOE ('20261130T134005Z', '2023-10-09T12:23:33Z' o 'AAAAMMDD') a 'DD/MM/AAAA'."""
+    if not ts:
+        return ts
+    raw = str(ts).strip()
+    if len(raw) >= 8 and raw[:8].isdigit():
+        return format_date_short(raw[:8])
+    if len(raw) >= 10 and raw[4] == "-" and raw[7] == "-":
+        return format_date_short(raw[:10].replace("-", ""))
+    return raw
+
+
 def _convert_html_table_to_markdown(match: re.Match[str]) -> str:
     """Convierte un bloque <table>...</table> HTML a tabla Markdown legible."""
     table_html = match.group(0)
