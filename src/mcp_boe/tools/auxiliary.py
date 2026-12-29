@@ -12,6 +12,7 @@ from typing import Dict, Any, List, Optional
 from mcp.types import TextContent, Tool
 
 from ..utils.http_client import BOEHTTPClient, APIError
+from ..utils.formatting import READ_ONLY_TOOL_ANNOTATIONS
 from ..models.boe_models import validate_boe_identifier
 
 logger = logging.getLogger(__name__)
@@ -29,6 +30,7 @@ class AuxiliaryTools:
             Tool(
                 name="get_departments_table",
                 description="Obtiene la tabla de códigos de departamentos oficiales",
+                annotations=READ_ONLY_TOOL_ANNOTATIONS,
                 inputSchema={
                     "type": "object",
                     "properties": {
@@ -56,6 +58,7 @@ class AuxiliaryTools:
             Tool(
                 name="get_legal_ranges_table",
                 description="Obtiene la tabla de rangos normativos (Ley, Real Decreto, etc.)",
+                annotations=READ_ONLY_TOOL_ANNOTATIONS,
                 inputSchema={
                     "type": "object",
                     "properties": {
@@ -76,6 +79,7 @@ class AuxiliaryTools:
             Tool(
                 name="get_matters_table", 
                 description="Obtiene la tabla de materias/temáticas del vocabulario controlado",
+                annotations=READ_ONLY_TOOL_ANNOTATIONS,
                 inputSchema={
                     "type": "object",
                     "properties": {
@@ -98,6 +102,7 @@ class AuxiliaryTools:
             Tool(
                 name="get_scopes_table",
                 description="Obtiene la tabla de ámbitos (estatal, autonómico)",
+                annotations=READ_ONLY_TOOL_ANNOTATIONS,
                 inputSchema={
                     "type": "object",
                     "properties": {},
@@ -108,6 +113,7 @@ class AuxiliaryTools:
             Tool(
                 name="get_consolidation_states_table",
                 description="Obtiene la tabla de estados de consolidación",
+                annotations=READ_ONLY_TOOL_ANNOTATIONS,
                 inputSchema={
                     "type": "object",
                     "properties": {},
@@ -118,6 +124,7 @@ class AuxiliaryTools:
             Tool(
                 name="search_auxiliary_data",
                 description="Busca información específica en las tablas auxiliares",
+                annotations=READ_ONLY_TOOL_ANNOTATIONS,
                 inputSchema={
                     "type": "object",
                     "properties": {
@@ -139,6 +146,7 @@ class AuxiliaryTools:
             Tool(
                 name="get_code_description",
                 description="Obtiene la descripción de un código específico",
+                annotations=READ_ONLY_TOOL_ANNOTATIONS,
                 inputSchema={
                     "type": "object",
                     "properties": {
@@ -164,6 +172,7 @@ class AuxiliaryTools:
                     "código padre para explorar jerarquías, filtro de texto y paginación. "
                     "Complementa a get_departments_table con más opciones de filtrado."
                 ),
+                annotations=READ_ONLY_TOOL_ANNOTATIONS,
                 inputSchema={
                     "type": "object",
                     "properties": {
@@ -198,6 +207,7 @@ class AuxiliaryTools:
                     "Devuelve las materias/temas del vocabulario controlado asociados a una norma. "
                     "Útil para entender la temática de una ley y encontrar filtros para búsquedas relacionadas."
                 ),
+                annotations=READ_ONLY_TOOL_ANNOTATIONS,
                 inputSchema={
                     "type": "object",
                     "properties": {
@@ -218,6 +228,7 @@ class AuxiliaryTools:
                     "y rangos normativos que podrían usarse como filtros en otras herramientas. "
                     "Útil para descubrir los códigos correctos antes de una búsqueda de legislación."
                 ),
+                annotations=READ_ONLY_TOOL_ANNOTATIONS,
                 inputSchema={
                     "type": "object",
                     "properties": {
@@ -471,7 +482,7 @@ class AuxiliaryTools:
         output.append("")
 
         # Agrupar por jerarquía
-        hierarchy_groups = {
+        hierarchy_groups: Dict[str, List[Any]] = {
             "Normas constitucionales": [],
             "Leyes": [],
             "Decretos": [], 
@@ -786,26 +797,27 @@ class AuxiliaryTools:
                 if table_type in table_mapping:
                     tables_to_search = [table_mapping[table_type]]
 
-            # Buscar en cada tabla
-            for table_key, table_name, table_display in tables_to_search:
-                try:
-                    response = await self.client.get_auxiliary_table(table_name)
-                    if response.get('data'):
-                        table_results = self._search_in_table(
-                            response['data'], 
-                            query, 
-                            table_display
-                        )
-                        found_results.extend(table_results)
-                except APIError:
-                    # Tabla no disponible, continuar con las siguientes
+            # Buscar en cada tabla en paralelo
+            responses = await asyncio.gather(
+                *[self.client.get_auxiliary_table(t_name) for _, t_name, _ in tables_to_search],
+                return_exceptions=True,
+            )
+            for (_, _, table_display), response in zip(tables_to_search, responses):
+                if isinstance(response, BaseException):
                     continue
+                if response.get('data'):
+                    table_results = self._search_in_table(
+                        response['data'],
+                        query,
+                        table_display
+                    )
+                    found_results.extend(table_results)
 
             if not found_results:
                 output.append(f"No se encontraron resultados para '{query}' en las tablas auxiliares.")
             else:
                 # Agrupar por tabla
-                results_by_table = {}
+                results_by_table: Dict[str, List[Dict[str, Any]]] = {}
                 for result in found_results:
                     table = result['table']
                     if table not in results_by_table:
@@ -909,22 +921,24 @@ class AuxiliaryTools:
 
             found_descriptions = []
 
-            # Buscar en cada tabla
-            for table_name, table_display in tables_to_search:
-                try:
-                    response = await self.client.get_auxiliary_table(table_name)
-                    if response.get('data'):
-                        entries = response['data'].get('entradas', [])
-                        for entry in entries:
-                            if entry.get('codigo') == code:
-                                found_descriptions.append({
-                                    'type': table_display,
-                                    'descripcion': entry.get('descripcion', 'Sin descripción'),
-                                    'activo': entry.get('activo', True)
-                                })
-                                break
-                except APIError:
+            # Buscar en cada tabla en paralelo
+            responses = await asyncio.gather(
+                *[self.client.get_auxiliary_table(t_name) for t_name, _ in tables_to_search],
+                return_exceptions=True,
+            )
+            for (_, table_display), response in zip(tables_to_search, responses):
+                if isinstance(response, BaseException):
                     continue
+                if response.get('data'):
+                    entries = response['data'].get('entradas', [])
+                    for entry in entries:
+                        if entry.get('codigo') == code:
+                            found_descriptions.append({
+                                'type': table_display,
+                                'descripcion': entry.get('descripcion', 'Sin descripción'),
+                                'activo': entry.get('activo', True)
+                            })
+                            break
 
             # Formatear resultado
             if not found_descriptions:
@@ -1188,7 +1202,7 @@ class AuxiliaryTools:
             query_lower = query.lower()
 
             for table_name, result in zip(table_names, results):
-                if isinstance(result, Exception):
+                if isinstance(result, BaseException):
                     continue
                 if not result.get('data'):
                     continue

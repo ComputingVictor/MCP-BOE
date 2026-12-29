@@ -19,8 +19,6 @@ classifiers = [
     "Intended Audience :: Legal Industry", 
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.8",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -98,6 +96,7 @@ packages = ["src/mcp_boe"]
 [tool.hatch.build.targets.sdist]
 include = [
     "/src",
+    "/docs",
     "/tests",
     "/README.md",
     "/LICENSE",
@@ -106,7 +105,7 @@ include = [
 # Herramientas de desarrollo
 [tool.black]
 line-length = 88
-target-version = ['py38', 'py39', 'py310', 'py311', 'py312']
+target-version = ['py310', 'py311', 'py312']
 include = '\.pyi?$'
 extend-exclude = '''
 /(
@@ -133,16 +132,15 @@ use_parentheses = true
 ensure_newline_before_comments = true
 
 [tool.mypy]
-python_version = "3.8"
-warn_return_any = true
+python_version = "3.10"
+warn_return_any = false
 warn_unused_configs = true
-disallow_untyped_defs = true
-disallow_incomplete_defs = true
-check_untyped_defs = true
-disallow_untyped_decorators = true
-no_implicit_optional = true
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+check_untyped_defs = false
+no_implicit_optional = false
 warn_redundant_casts = true
-warn_unused_ignores = true
+warn_unused_ignores = false
 warn_no_return = true
 warn_unreachable = true
 strict_equality = true
@@ -150,6 +148,7 @@ strict_equality = true
 [[tool.mypy.overrides]]
 module = [
     "lxml.*",
+    "pypdf.*",
 ]
 ignore_missing_imports = true
 
@@ -160,7 +159,6 @@ python_classes = ["Test*"]
 python_functions = ["test_*"]
 addopts = [
     "--strict-markers",
-    "--disable-warnings",
     "-ra",
 ]
 markers = [

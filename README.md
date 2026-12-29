@@ -15,10 +15,12 @@ Un servidor MCP que permite a Claude y otros LLMs acceder a la API oficial del B
 - **🔍 Búsqueda de Legislación**: Buscar en más de 50.000 normas consolidadas con filtros por departamento, rango normativo, materia y fechas
 - **📰 Sumarios del BOE/BORME**: Acceder a publicaciones diarias, búsquedas recientes y resúmenes semanales
 - **🏛️ Tablas Auxiliares**: Consultar códigos de departamentos, materias, rangos normativos y ámbitos
-- **📄 Lectura de PDFs**: Descargar y extraer el texto de cualquier documento del BOE para analizarlo
+- **📄 Lectura de Documentos (XML y PDF)**: Leer cualquier documento del BOE prefiriendo XML estructurado (con tablas en Markdown) o PDF paginado
+- **⚡ Caché TTL y Concurrencia**: Caché en memoria configurable, consultas multi-día en paralelo y reintentos con backoff exponencial + soporte HTTP 429
+- **🔗 Recursos MCP Dinámicos**: Plantillas `boe://law/{law_id}`, `boe://summary/{date}`, `boe://tables/{table_name}` y anotaciones `readOnlyHint` en todas las herramientas
 - **💬 Prompts integrados**: Plantillas de consulta listas para usar en Claude
 - **📊 Datos Oficiales**: Conecta directamente con la API oficial del BOE
-- **⚙️ Configurable**: Timeout, reintentos y nivel de log via variables de entorno
+- **⚙️ Configurable**: Timeout, reintentos, caché, rate limiting y nivel de log via variables de entorno
 
 ## 📋 Tabla de Contenidos
 
@@ -30,6 +32,7 @@ Un servidor MCP que permite a Claude y otros LLMs acceder a la API oficial del B
 - [Lectura de PDFs](#-lectura-de-pdfs)
 - [Variables de entorno](#-variables-de-entorno)
 - [Ejemplos de uso](#-ejemplos-de-uso)
+- [Uso jurídico y advertencias del texto consolidado](#%EF%B8%8F-uso-jurídico-y-advertencias-del-texto-consolidado)
 - [Solución de problemas](#-solución-de-problemas)
 - [Estructura del proyecto](#-estructura-del-proyecto)
 
@@ -191,7 +194,7 @@ Compara dos normas e identifica relaciones de modificación o derogación entre 
 
 ## 🔧 Herramientas disponibles
 
-**31 herramientas en total** organizadas en 5 grupos.
+**32 herramientas en total** organizadas en 5 grupos (todas anotadas como solo lectura con `ToolAnnotations`).
 
 ### 📜 Legislación Consolidada (9 herramientas)
 
@@ -200,9 +203,9 @@ Compara dos normas e identifica relaciones de modificación o derogación entre 
 | `search_consolidated_legislation` | Busca en más de 50.000 normas consolidadas | `query`, `title`, `department_code`, `legal_range_code`, `matter_code`, `from_date`, `to_date`, `limit`, `include_derogated` |
 | `get_consolidated_law` | Obtiene metadatos, análisis jurídico y texto de una norma | `law_id`, `include_metadata`, `include_analysis`, `include_full_text`, `include_eli_metadata` |
 | `get_law_structure` | Índice completo de una norma (artículos, disposiciones, anexos) | `law_id` |
-| `get_law_text_block` | Texto de un artículo o disposición específica | `law_id`, `block_id` |
+| `get_law_text_block` | Texto de un artículo o disposición específica (actual o histórico en una fecha) | `law_id`, `block_id`, `date` |
 | `find_related_laws` | Normas que modifican, derogan o son modificadas por una norma | `law_id`, `relation_type` |
-| `compare_law_versions` | Compara el texto de una norma entre dos fechas, detectando artículos añadidos, modificados o eliminados | `law_id`, `from_date`, `to_date`, `granularity` |
+| `compare_law_versions` | Compara el texto de una norma entre dos fechas con diff unificado por artículo | `law_id`, `from_date`, `to_date`, `granularity` |
 | `search_law_articles` | Busca artículos concretos dentro de una norma sin descargar el texto completo | `law_id`, `query`, `search_in`, `limit` |
 | `get_law_metadata` | Obtiene solo los metadatos de una norma (rango, fecha, órgano, estado, enlaces) sin cargar el texto | `law_id` |
 | `list_related_laws` | Lista normas relacionadas con control granular sobre qué tipos de relación incluir | `law_id`, `include_derogating`, `include_development`, `include_references` |
@@ -243,21 +246,32 @@ Compara dos normas e identifica relaciones de modificación o derogación entre 
 | `explain_law_structure` | Describe la estructura jerárquica de una norma con recuento de elementos por nivel | `law_id` |
 | `normalize_boe_reference` | Normaliza una referencia textual a una norma o sumario en campos estructurados | `reference_text` |
 
-### 📄 Lectura de PDFs (1 herramienta)
+### 📄 Lectura de Documentos — XML y PDF (2 herramientas)
 
 | Herramienta | Descripción | Parámetros clave |
 |-------------|-------------|------------------|
-| `read_boe_pdf` | Descarga y extrae el texto de un PDF del BOE | `source`, `max_pages` |
+| `read_boe_document` | Lee el texto completo de cualquier documento del BOE prefiriendo XML estructurado (con tablas en Markdown) y fallback automático a PDF | `source`, `prefer_xml`, `max_chars` |
+| `read_boe_pdf` | Descarga y extrae el texto de un PDF del BOE con soporte de paginación | `source`, `start_page`, `max_pages` |
 
 **`source`** acepta dos formatos:
-- **URL directa**: la que aparece en el campo `url_pdf` de los sumarios  
+- **URL directa**: la que aparece en el campo `url_pdf` o `url_xml` de los sumarios (solo se permiten URLs `https://(www.)boe.es/...`)  
   `https://www.boe.es/boe/dias/2025/03/28/pdfs/BOE-A-2025-6192.pdf`
-- **Identificador BOE**: el servidor consulta la API para obtener la fecha y construye la URL  
+- **Identificador BOE**: el servidor consulta el XML oficial o la API para construir la URL  
   `BOE-A-2025-6192` o `BOE-A-2015-10566`
 
-**`max_pages`** — páginas máximas a leer (por defecto `30`, máximo `100`).
+**`start_page` y `max_pages`** (en `read_boe_pdf`) — permiten leer documentos largos por bloques de páginas (ej. `start_page: 31, max_pages: 30`).
 
-Límites aplicados: PDFs de hasta **10 MB** y **80.000 caracteres** de texto devuelto al LLM.
+Límites aplicados: documentos de hasta **10 MB** y **80.000 caracteres** de texto devuelto al LLM.
+
+### 🔗 Recursos MCP disponibles
+
+- `boe://help` — Guía resumida de todas las herramientas y códigos
+- `boe://status` — Estado de conectividad con la API del BOE
+- `boe://legal-guide` — Ejemplos jurídicos verificados, formato de cita y advertencias sobre texto consolidado
+- `boe://law/{law_id}` — Metadatos y análisis de una norma consolidada
+- `boe://law/{law_id}/block/{block_id}` — Bloque/artículo específico de una norma
+- `boe://summary/{date}` — Sumario diario del BOE (`AAAAMMDD`)
+- `boe://tables/{table_name}` — Tabla auxiliar (`departamentos`, `rangos`, `materias`, `ambitos`, `estados-consolidacion`)
 
 **Ejemplos de uso en Claude:**
 
@@ -304,8 +318,11 @@ Busca el sumario del BOE de hoy y léeme el PDF del primer real decreto que apar
 | Variable | Descripción | Valor por defecto |
 |----------|-------------|-------------------|
 | `BOE_HTTP_TIMEOUT` | Timeout en segundos para peticiones HTTP | `30.0` |
-| `BOE_MAX_RETRIES` | Número máximo de reintentos ante errores de red o 5xx | `3` |
-| `BOE_RETRY_DELAY` | Segundos de espera base entre reintentos (backoff lineal) | `1.0` |
+| `BOE_MAX_RETRIES` | Número máximo de reintentos ante errores de red, 429 o 5xx | `3` |
+| `BOE_RETRY_DELAY` | Segundos de espera base entre reintentos (backoff exponencial con jitter) | `1.0` |
+| `ENABLE_CACHE` | Activa caché TTL en memoria (tablas auxiliares, textos XML y sumarios) | `true` |
+| `RATE_LIMIT_REQUESTS` | Máximo de peticiones HTTP por ventana (`0` para desactivar) | `60` |
+| `RATE_LIMIT_WINDOW` | Duración de la ventana de rate limiting en segundos | `60` |
 | `LOG_LEVEL` | Nivel de logging (`DEBUG`, `INFO`, `WARNING`, `ERROR`) | `INFO` |
 
 Ejemplo de configuración en Claude Desktop:
@@ -377,6 +394,16 @@ asyncio.run(main())
 python -m mcp_boe.server --mode diagnose
 ```
 
+## ⚖️ Uso jurídico y advertencias del texto consolidado
+
+> **Aviso importante:** Según advierte la propia Agencia Estatal BOE ([FAQ Legislación Consolidada](https://www.boe.es/datosabiertos/faq/consolidada.php)), el **texto consolidado** tiene carácter **meramente informativo**, **carece de valor jurídico** y solo refleja modificaciones y derogaciones expresas. Para fines jurídicos (escritos, dictámenes o asesoramiento), contrasta siempre con la **publicación oficial** del BOE.
+
+Consulta la guía completa en [docs/ejemplos-juridicos.md](docs/ejemplos-juridicos.md) (también accesible desde clientes MCP mediante el recurso `boe://legal-guide`), donde encontrarás:
+
+- **Formato de cita recomendado** (título, `BOE-A-...`, artículo/bloque, fecha de versión, enlace oficial y aviso informativo).
+- **Ejemplos verificados**: norma vigente (`BOE-A-1978-31229`, art. 14 CE), contraste vigente vs. derogada (`BOE-A-2018-16673` frente a `BOE-A-1999-23750`) y ejemplo negativo (no inventar plazos ausentes).
+- **Checklist antes de citar** (vigencia en la fecha relevante, literalidad, transitorias/modificaciones, contraste oficial y ausencia de datos de clientes o expedientes).
+
 ## 🐛 Solución de problemas
 
 ### El servidor no aparece en Claude Desktop
@@ -421,9 +448,12 @@ MCP-BOE/
 │   │   ├── summaries.py        # 7 herramientas de sumarios BOE/BORME
 │   │   ├── auxiliary.py        # 10 herramientas de tablas auxiliares
 │   │   ├── analysis.py         # 4 herramientas de calidad de vida para LLMs
-│   │   └── documents.py        # 1 herramienta de lectura de PDFs
+│   │   └── documents.py        # 2 herramientas de lectura de documentos (XML y PDF)
 │   └── utils/
-│       └── http_client.py      # Cliente HTTP asíncrono con reintentos
+│       ├── formatting.py       # Limpieza HTML/tablas, fechas ES, diffs y anotaciones MCP
+│       └── http_client.py      # Cliente HTTP asíncrono con caché TTL, rate limit y reintentos
+├── docs/
+│   └── ejemplos-juridicos.md   # Ejemplos jurídicos verificados y advertencias de uso
 ├── examples/
 │   └── basic_usage.py
 ├── tests/

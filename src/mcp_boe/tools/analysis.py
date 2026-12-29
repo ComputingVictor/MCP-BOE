@@ -14,6 +14,7 @@ from typing import Dict, Any, List, Optional
 from mcp.types import TextContent, Tool
 
 from ..utils.http_client import BOEHTTPClient, APIError
+from ..utils.formatting import READ_ONLY_TOOL_ANNOTATIONS, clean_html_to_markdown
 from ..models.boe_models import validate_boe_identifier
 
 logger = logging.getLogger(__name__)
@@ -42,6 +43,7 @@ class AnalysisTools:
                     "disposiciones) con su título y el primer párrafo de cada uno, sin texto completo. "
                     "Útil para obtener una visión rápida del contenido antes de profundizar."
                 ),
+                annotations=READ_ONLY_TOOL_ANNOTATIONS,
                 inputSchema={
                     "type": "object",
                     "properties": {
@@ -62,6 +64,7 @@ class AnalysisTools:
                     "Permite al LLM leer normas largas trozo a trozo sin cargarlas enteras. "
                     "Usa el cursor devuelto en next_cursor para obtener el siguiente fragmento."
                 ),
+                annotations=READ_ONLY_TOOL_ANNOTATIONS,
                 inputSchema={
                     "type": "object",
                     "properties": {
@@ -93,6 +96,7 @@ class AnalysisTools:
                     "lista de niveles con tipo, id, título y número de hijos directos. "
                     "Más conciso que get_law_structure, ideal para entender la organización rápidamente."
                 ),
+                annotations=READ_ONLY_TOOL_ANNOTATIONS,
                 inputSchema={
                     "type": "object",
                     "properties": {
@@ -114,6 +118,7 @@ class AnalysisTools:
                     "'Orden TED/1234/2023', 'BOE del 3 de mayo de 2024, sec. I', etc. "
                     "Devuelve el tipo, identificador normalizado y otros campos extraídos."
                 ),
+                annotations=READ_ONLY_TOOL_ANNOTATIONS,
                 inputSchema={
                     "type": "object",
                     "properties": {
@@ -224,18 +229,9 @@ class AnalysisTools:
 
     def _extract_first_paragraph(self, html: str) -> str:
         """Extrae el primer párrafo de texto de un fragmento HTML."""
-        # Buscar primer <p>...</p>
         match = re.search(r'<p[^>]*>(.*?)</p>', html, re.DOTALL | re.IGNORECASE)
-        if match:
-            text = match.group(1)
-        else:
-            text = html
-
-        # Limpiar tags HTML básicos
-        text = re.sub(r'<[^>]+>', ' ', text)
-        text = re.sub(r'\s+', ' ', text).strip()
-
-        # Truncar a 200 caracteres
+        raw = match.group(1) if match else html
+        text = re.sub(r'\s+', ' ', clean_html_to_markdown(raw)).strip()
         if len(text) > 200:
             text = text[:197] + '…'
         return text
@@ -355,18 +351,8 @@ class AnalysisTools:
             return [TextContent(type="text", text=f"Error interno: {str(e)}")]
 
     def _clean_html(self, html: str) -> str:
-        """Limpia HTML básico para texto plano."""
-        text = re.sub(r'</p>\s*<p[^>]*>', '\n\n', html)
-        text = re.sub(r'<p[^>]*>', '', text)
-        text = re.sub(r'</p>', '', text)
-        text = re.sub(r'<li[^>]*>', '\n• ', text)
-        text = re.sub(r'</li>', '', text)
-        text = re.sub(r'</?[uo]l[^>]*>', '', text)
-        text = re.sub(r'<strong[^>]*>(.*?)</strong>', r'**\1**', text)
-        text = re.sub(r'<em[^>]*>(.*?)</em>', r'*\1*', text)
-        text = re.sub(r'<[^>]+>', '', text)
-        text = re.sub(r'\n{3,}', '\n\n', text)
-        return text.strip()
+        """Limpia HTML a texto Markdown legible."""
+        return clean_html_to_markdown(html)
 
     # =========================================================================
     # explain_law_structure

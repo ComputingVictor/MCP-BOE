@@ -10,6 +10,8 @@ import logging
 import sys
 from typing import Any, Sequence
 
+from pydantic import AnyUrl
+
 from mcp.server import NotificationOptions, Server
 from mcp.server.models import InitializationOptions
 import mcp.server.stdio
@@ -115,8 +117,9 @@ class BOEMCPServer:
                 "paginate_law_text":               lambda a: self.analysis_tools.paginate_law_text(a),
                 "explain_law_structure":           lambda a: self.analysis_tools.explain_law_structure(a),
                 "normalize_boe_reference":         lambda a: self.analysis_tools.normalize_boe_reference(a),
-                # Documentos PDF
+                # Documentos (PDF y XML)
                 "read_boe_pdf":                    lambda a: self.document_tools.read_boe_pdf(a),
+                "read_boe_document":               lambda a: self.document_tools.read_boe_document(a),
             }
 
             handler = dispatch.get(name)
@@ -192,8 +195,10 @@ class BOEMCPServer:
                                     "Por favor:\n"
                                     "1. Usa `search_consolidated_legislation` para encontrar las normas relevantes.\n"
                                     "2. Para las 2-3 más relevantes, usa `get_consolidated_law` para obtener sus metadatos y análisis.\n"
-                                    "3. Presenta un resumen claro con: título, fecha de publicación, estado de vigencia y enlace al BOE.\n"
-                                    "4. Indica si alguna norma ha sido modificada o derogada recientemente."
+                                    "3. Presenta un resumen claro con: título, identificador BOE-A, fecha de publicación, estado de vigencia y enlace oficial al BOE.\n"
+                                    "4. Indica si alguna norma ha sido modificada o derogada (y con qué fecha o salvedades).\n"
+                                    "5. No inventes artículos, plazos ni requisitos que no figuren literalmente en el texto recuperado.\n"
+                                    "6. Advierte que el texto consolidado del BOE es meramente informativo y carece de valor jurídico oficial."
                                 ),
                             ),
                         )
@@ -217,7 +222,8 @@ class BOEMCPServer:
                                     "3. Usa `find_related_laws` para identificar normas que la modifican o derogan.\n"
                                     "4. Presenta un informe estructurado con: datos básicos, estado actual, "
                                     "materias que regula, historial de modificaciones y estructura.\n"
-                                    "5. Señala si la consolidación está actualizada o si hay cambios pendientes."
+                                    "5. Señala si la consolidación está actualizada o si hay cambios pendientes.\n"
+                                    "6. Cita siempre el identificador BOE-A, bloque exacto y enlace oficial, sin inventar plazos ni contenido ausente, e incluye la advertencia de que el texto consolidado es meramente informativo y debe contrastarse con la publicación oficial del BOE."
                                 ),
                             ),
                         )
@@ -266,7 +272,7 @@ class BOEMCPServer:
                                     f"2. Usa `get_consolidated_law` para obtener los metadatos de `{id2}`.\n"
                                     f"3. Usa `find_related_laws` en cada una para ver si existe relación directa entre ellas.\n"
                                     "4. Elabora una tabla comparativa con: rango normativo, fecha, departamento, estado de vigencia.\n"
-                                    "5. Explica si una modifica, complementa o deroga a la otra, y en qué aspectos."
+                                    "5. Explica si una modifica, complementa o deroga a la otra (incluyendo fecha de efectos y excepciones o disposiciones transitorias), sin inventar contenido ausente y recordando que el texto consolidado del BOE es meramente informativo."
                                 ),
                             ),
                         )
@@ -281,142 +287,205 @@ class BOEMCPServer:
             """Lista los recursos disponibles."""
             return [
                 types.Resource(
-                    uri="boe://help",
+                    uri=AnyUrl("boe://help"),
                     name="Ayuda del MCP BOE",
                     description="Guía de uso de las herramientas del BOE",
                     mimeType="text/markdown",
                 ),
                 types.Resource(
-                    uri="boe://status",
+                    uri=AnyUrl("boe://status"),
                     name="Estado del servicio",
                     description="Estado actual de la conectividad con la API del BOE",
                     mimeType="text/plain",
                 ),
+                types.Resource(
+                    uri=AnyUrl("boe://legal-guide"),
+                    name="Guía de uso jurídico y advertencias del BOE",
+                    description="Formato de cita recomendado, ejemplos verificados y advertencia sobre texto consolidado informativo",
+                    mimeType="text/markdown",
+                ),
+            ]
+
+        @self.server.list_resource_templates()
+        async def handle_list_resource_templates() -> list[types.ResourceTemplate]:
+            """Lista las plantillas de recursos dinámicos disponibles."""
+            return [
+                types.ResourceTemplate(
+                    uriTemplate="boe://law/{law_id}",
+                    name="Norma consolidada del BOE",
+                    description="Metadatos y análisis jurídico de una norma por su ID (ej: BOE-A-2015-10566)",
+                    mimeType="text/markdown",
+                ),
+                types.ResourceTemplate(
+                    uriTemplate="boe://law/{law_id}/block/{block_id}",
+                    name="Bloque de texto de una norma",
+                    description="Texto vigente de un artículo o disposición concreta (ej: boe://law/BOE-A-2015-10566/block/a1)",
+                    mimeType="text/markdown",
+                ),
+                types.ResourceTemplate(
+                    uriTemplate="boe://summary/{date}",
+                    name="Sumario diario del BOE",
+                    description="Sumario del BOE para una fecha AAAAMMDD (ej: boe://summary/20240529)",
+                    mimeType="text/markdown",
+                ),
+                types.ResourceTemplate(
+                    uriTemplate="boe://tables/{table_name}",
+                    name="Tabla auxiliar del BOE",
+                    description="Tabla oficial de códigos: departamentos, rangos, materias, ambitos o estados-consolidacion",
+                    mimeType="text/markdown",
+                ),
             ]
 
         @self.server.read_resource()
-        async def handle_read_resource(uri: str) -> str:
-            """Lee un recurso específico."""
-            if uri == "boe://help":
-                return self._get_help_content()
-            elif uri == "boe://status":
-                return await self._get_status_content()
-            else:
-                raise ValueError(f"Recurso desconocido: {uri}")
+        async def handle_read_resource(uri: Any) -> str:
+            """Lee un recurso estático o dinámico específico."""
+            return await self._read_resource_content(str(uri))
+
+    async def _read_resource_content(self, uri: str) -> str:
+        """Resuelve un URI de recurso estático o dinámico."""
+        if uri == "boe://help":
+            return self._get_help_content()
+        if uri == "boe://status":
+            return await self._get_status_content()
+        if uri == "boe://legal-guide":
+            return self._get_legal_guide_content()
+
+        # Plantillas dinámicas
+        if uri.startswith("boe://law/"):
+            rest = uri.removeprefix("boe://law/").strip("/")
+            if "/block/" in rest:
+                law_id, block_id = rest.split("/block/", 1)
+                if not self.legislation_tools:
+                    raise ValueError("Servidor no inicializado")
+                res = await self.legislation_tools.get_law_text_block(
+                    {"law_id": law_id, "block_id": block_id}
+                )
+                return res[0].text if res else ""
+            if not self.legislation_tools:
+                raise ValueError("Servidor no inicializado")
+            res = await self.legislation_tools.get_consolidated_law(
+                {"law_id": rest, "include_metadata": True, "include_analysis": True}
+            )
+            return res[0].text if res else ""
+
+        if uri.startswith("boe://summary/"):
+            date = uri.removeprefix("boe://summary/").strip("/")
+            if not self.summary_tools:
+                raise ValueError("Servidor no inicializado")
+            res = await self.summary_tools.get_boe_summary({"date": date})
+            return res[0].text if res else ""
+
+        if uri.startswith("boe://tables/"):
+            table_name = uri.removeprefix("boe://tables/").strip("/")
+            if not self.auxiliary_tools:
+                raise ValueError("Servidor no inicializado")
+            table_dispatch = {
+                "departamentos": self.auxiliary_tools.get_departments_table,
+                "rangos": self.auxiliary_tools.get_legal_ranges_table,
+                "materias": self.auxiliary_tools.get_matters_table,
+                "ambitos": self.auxiliary_tools.get_scopes_table,
+                "estados-consolidacion": self.auxiliary_tools.get_consolidation_states_table,
+            }
+            fn = table_dispatch.get(table_name)
+            if fn is None:
+                raise ValueError(
+                    f"Tabla auxiliar desconocida: {table_name}. "
+                    f"Válidas: {', '.join(table_dispatch)}"
+                )
+            res = await fn({})
+            return res[0].text if res else ""
+
+        raise ValueError(f"Recurso desconocido: {uri}")
 
     def _get_help_content(self) -> str:
-        """Genera el contenido de ayuda."""
+        """Genera el contenido de ayuda actualizado con las 32 herramientas y recursos."""
         return """# 📖 Guía del MCP BOE
 
-## 🔍 Herramientas de Legislación Consolidada
+## 🔍 Herramientas de Legislación Consolidada (9)
 
-### `search_consolidated_legislation`
-Busca normas en la legislación consolidada del BOE.
+- `search_consolidated_legislation` — Busca normas con escalado automático (título exacto → palabras en título → texto completo) y filtros por departamento, rango, materia y fechas.
+- `get_consolidated_law` — Metadatos, análisis jurídico, ELI y texto consolidado de una norma.
+- `get_law_metadata` — Solo metadatos rápidos sin cargar texto.
+- `get_law_text_block` — Obtiene un artículo o disposición concreta; admite `date` (AAAAMMDD / YYYY-MM-DD) para consulta histórica *point-in-time*.
+- `get_law_structure` — Índice completo de bloques de una norma.
+- `find_related_laws` — Normas que modifican o derogan una ley (filtro por tipo único).
+- `list_related_laws` — Normas relacionadas con control granular (`include_derogating`, `include_development`, `include_references`).
+- `compare_law_versions` — Compara versiones entre dos fechas con diff unificado por artículo.
+- `search_law_articles` — Busca texto dentro de los artículos vigentes de una norma.
 
-**Ejemplos:**
-- `"query": "Ley 40/2015"` - Busca por título
-- `"query": "procedimiento administrativo"` - Búsqueda por texto
-- `"department_code": "7723"` - Filtrar por Jefatura del Estado
-- `"from_date": "20200101", "to_date": "20201231"` - Rango de fechas
+## 📰 Herramientas de Sumarios BOE / BORME (7)
 
-### `get_consolidated_law`
-Obtiene información completa de una norma específica.
+- `get_boe_summary` — Sumario del BOE para una fecha (`date: "AAAAMMDD"`).
+- `get_borme_summary` — Sumario del BORME (Registro Mercantil).
+- `search_recent_boe` — Busca documentos en el BOE de los últimos días (descarga paralela).
+- `get_weekly_summary` — Estadísticas y resumen semanal del BOE.
+- `get_boe_summary_range` — Agrega sumarios de un rango de fechas (máx. 31 días).
+- `watch_boe_changes` — Radar normativo por palabras clave y secciones (`sections: "1,3"`).
+- `group_summary_by_department` — Agrupa publicaciones de un rango por departamento emisor.
 
-**Ejemplo:**
-```json
-{
-  "law_id": "BOE-A-2015-10566",
-  "include_analysis": true,
-  "include_full_text": false
-}
-```
+## 🏛️ Herramientas de Tablas Auxiliares (10)
 
-### `get_law_text_block`
-Obtiene una sección específica de una norma.
+- `get_departments_table`, `get_legal_ranges_table`, `get_matters_table`, `get_scopes_table`, `get_consolidation_states_table`
+- `search_auxiliary_data` — Búsqueda en todas las tablas auxiliares.
+- `get_code_description` — Descripción de un código concreto.
+- `search_departments_advanced` — Búsqueda avanzada con filtro jerárquico `parent_code`.
+- `list_topics_for_law` — Materias del vocabulario controlado asociadas a una norma.
+- `suggest_auxiliary_filters` — Sugiere códigos de filtro a partir de texto libre.
 
-**Ejemplo:**
-```json
-{
-  "law_id": "BOE-A-2015-10566",
-  "block_id": "a1"
-}
-```
+## 🛠️ Calidad de vida para LLMs (4)
 
-### `get_law_structure`
-Obtiene el índice/estructura de una norma.
+- `summarize_law_sections` — Esqueleto de una norma con el primer párrafo de cada bloque.
+- `paginate_law_text` — Lee normas largas por páginas con cursor estable.
+- `explain_law_structure` — Resumen compacto de la estructura con conteos.
+- `normalize_boe_reference` — Normaliza citas libres (`Ley 40/2015`, `BOE del 3 de mayo de 2024`, etc.).
 
-### `find_related_laws`
-Encuentra normas relacionadas (modificaciones, derogaciones).
+## 📄 Lectura de Documentos (2)
 
-## 📰 Herramientas de Sumarios
+- `read_boe_document` — Lee el texto completo prefiriendo el XML oficial estructurado del BOE (con fallback automático a PDF).
+- `read_boe_pdf` — Descarga y extrae texto de PDFs de boe.es con paginación (`start_page`, `max_pages`).
 
-### `get_boe_summary`
-Obtiene el sumario del BOE para una fecha específica.
+## 🔗 Recursos MCP
 
-**Ejemplo:**
-```json
-{
-  "date": "20240529",
-  "section_filter": "1",
-  "max_items": 20
-}
-```
+- `boe://help` — Esta guía
+- `boe://status` — Estado de conectividad con la API del BOE
+- `boe://legal-guide` — Ejemplos jurídicos verificados, formato de cita y advertencias de texto consolidado
+- `boe://law/{law_id}` — Metadatos y análisis de una norma
+- `boe://law/{law_id}/block/{block_id}` — Bloque concreto de una norma
+- `boe://summary/{date}` — Sumario diario del BOE
+- `boe://tables/{table_name}` — Tabla auxiliar oficial
 
-### `get_borme_summary`
-Obtiene el sumario del BORME para una fecha específica.
+## 💡 Consejos rápidos
 
-### `search_recent_boe`
-Busca en los BOE de los últimos días.
-
-### `get_weekly_summary`
-Resumen estadístico semanal del BOE.
-
-## 📊 Herramientas de Tablas Auxiliares
-
-### `get_departments_table`
-Lista de departamentos oficiales con sus códigos.
-
-### `get_legal_ranges_table`
-Tipos de normas (Ley, Real Decreto, etc.).
-
-### `get_matters_table`
-Vocabulario controlado de materias/temáticas.
-
-### `search_auxiliary_data`
-Búsqueda general en todas las tablas auxiliares.
-
-### `get_code_description`
-Obtiene la descripción de un código específico.
-
-## 💡 Consejos de uso
-
-- **Fechas:** Siempre en formato AAAAMMDD (ej: 20240529)
-- **IDs de normas:** Formato BOE-A-YYYY-NNNNN (ej: BOE-A-2015-10566)
-- **Filtros:** Use códigos de departamentos y rangos para búsquedas precisas
-- **Límites:** Ajuste el parámetro `limit` para controlar el número de resultados
-- **Texto completo:** Use `include_full_text: false` por defecto para evitar respuestas muy largas
-
-## 📋 Códigos útiles
-
-**Departamentos principales:**
-- 7723: Jefatura del Estado
-- 1430: Ministerio de Justicia
-- 1470: Ministerio del Interior
-
-**Rangos normativos:**
-- 1300: Ley
-- 1200: Real Decreto
-- 1100: Real Decreto-ley
-- 800: Orden ministerial
-
-**Secciones del BOE:**
-- 1: Disposiciones generales
-- 2A: Autoridades y personal - Nombramientos
-- 2B: Autoridades y personal - Oposiciones
-- 3: Otras disposiciones
-- 4: Administración de Justicia
-- 5: Anuncios
+- **Fechas:** `AAAAMMDD` (algunas herramientas avanzadas también aceptan `YYYY-MM-DD`)
+- **IDs:** `BOE-A-YYYY-NNNNN` (ej: `BOE-A-2015-10566`)
+- **Secciones:** `1` (Disposiciones generales), `2A` (Nombramientos), `2B` (Oposiciones), `3` (Otras disposiciones), `4` (Justicia), `5` (Anuncios)
 """
+
+    def _get_legal_guide_content(self) -> str:
+        """Devuelve la guía de uso jurídico y advertencias del texto consolidado."""
+        from pathlib import Path
+
+        # Buscar docs/ejemplos-juridicos.md relativo al repositorio si está disponible
+        candidates = [
+            Path(__file__).resolve().parents[2] / "docs" / "ejemplos-juridicos.md",
+            Path.cwd() / "docs" / "ejemplos-juridicos.md",
+        ]
+        for path in candidates:
+            if path.is_file():
+                return path.read_text(encoding="utf-8")
+
+        return (
+            "# ⚖️ Advertencias de uso jurídico del texto consolidado del BOE\n\n"
+            "El texto consolidado del BOE es **meramente informativo**, **carece de valor jurídico** "
+            "y solo refleja modificaciones y derogaciones expresas "
+            "(https://www.boe.es/datosabiertos/faq/consolidada.php).\n\n"
+            "Antes de citar una norma:\n"
+            "1. Verifica vigencia en la fecha relevante y posibles derogaciones o transitorias.\n"
+            "2. Cita norma, identificador `BOE-A-...`, artículo/bloque exacto, fecha de consulta y enlace oficial.\n"
+            "3. No inventes plazos, sanciones ni requisitos ausentes en el texto literal.\n"
+            "4. Contrasta con la publicación oficial del BOE para escritos o asesoramiento.\n"
+            "5. No incluyas datos personales de clientes ni expedientes en las consultas.\n"
+        )
 
     async def _get_status_content(self) -> str:
         """Genera el contenido de estado del servicio."""
@@ -444,6 +513,7 @@ Obtiene la descripción de un código específico.
         self.summary_tools = SummaryTools(self.http_client)
         self.auxiliary_tools = AuxiliaryTools(self.http_client)
         self.analysis_tools = AnalysisTools(self.http_client)
+        self.document_tools = DocumentTools(self.http_client)
 
         logger.info("Servidor MCP BOE inicializado correctamente")
 
@@ -562,12 +632,12 @@ class BOEMCPConfig:
         # Configuración de logging
         self.log_level = os.getenv('LOG_LEVEL', 'INFO').upper()
         
-        # Cache (para futuras versiones)
-        self.enable_cache = os.getenv('ENABLE_CACHE', 'false').lower() == 'true'
+        # Cache TTL en memoria (activado por defecto)
+        self.enable_cache = os.getenv('ENABLE_CACHE', 'true').lower() == 'true'
         
-        # Rate limiting (para ser respetuosos con la API del BOE)
-        self.rate_limit_requests = int(os.getenv('RATE_LIMIT_REQUESTS', '10'))
-        self.rate_limit_window = int(os.getenv('RATE_LIMIT_WINDOW', '60'))
+        # Rate limiting (para ser respetuosos con la API del BOE; 0 = desactivado)
+        self.rate_limit_requests = int(os.getenv('RATE_LIMIT_REQUESTS', '60'))
+        self.rate_limit_window = float(os.getenv('RATE_LIMIT_WINDOW', '60'))
 
     def configure_logging(self):
         """Configura el sistema de logging."""
@@ -596,7 +666,10 @@ class BOEMCPServerWithConfig(BOEMCPServer):
         self.http_client = BOEHTTPClient(
             timeout=self.config.http_timeout,
             max_retries=self.config.max_retries,
-            retry_delay=self.config.retry_delay
+            retry_delay=self.config.retry_delay,
+            enable_cache=self.config.enable_cache,
+            rate_limit_requests=self.config.rate_limit_requests,
+            rate_limit_window=self.config.rate_limit_window,
         )
         
         # Inicializar herramientas
@@ -604,6 +677,7 @@ class BOEMCPServerWithConfig(BOEMCPServer):
         self.summary_tools = SummaryTools(self.http_client)
         self.auxiliary_tools = AuxiliaryTools(self.http_client)
         self.analysis_tools = AnalysisTools(self.http_client)
+        self.document_tools = DocumentTools(self.http_client)
 
         logger.info("Servidor MCP BOE inicializado con configuración personalizada")
 
