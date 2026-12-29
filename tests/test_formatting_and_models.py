@@ -31,6 +31,7 @@ from mcp_boe.utils.formatting import (
     clean_html_to_markdown,
     format_date_short,
     format_date_spanish,
+    format_timestamp_short,
     generate_unified_diff,
     get_spanish_weekday,
 )
@@ -100,6 +101,14 @@ def test_format_date_spanish_invalid_passthrough():
 def test_format_date_short():
     assert format_date_short("20240529") == "29/05/2024"
     assert format_date_short("bad") == "bad"
+
+
+def test_format_timestamp_short():
+    assert format_timestamp_short("20261130T134005Z") == "30/11/2026"
+    assert format_timestamp_short("2023-10-09T12:23:33Z") == "09/10/2023"
+    assert format_timestamp_short("20250403") == "03/04/2025"
+    assert format_timestamp_short("desconocido") == "desconocido"
+    assert format_timestamp_short("") == ""
 
 
 def test_get_spanish_weekday():

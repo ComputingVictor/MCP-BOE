@@ -358,3 +358,110 @@ async def test_real_boe_api_wrapped_analisis_unwraps_references_and_materias():
     assert "Registro General de Protección de Datos" in topics
     assert "6000" in topics
 
+
+# ---------------------------------------------------------------------------
+# 4. Ampliación sugerida: LEC arts. 394 y 245 + trazabilidad temporal
+# ---------------------------------------------------------------------------
+
+def test_ejemplos_juridicos_includes_lec_costs_and_temporal_traceability():
+    content = GUIDE_PATH.read_text(encoding="utf-8")
+
+    # Ejemplo procesal de costas LEC (arts. 394 y 245) + reforma LO 1/2025
+    assert "BOE-A-2000-323" in content
+    assert "a394" in content
+    assert "a245" in content
+    assert "a244" in content
+    assert "BOE-A-2025-76" in content
+    assert "03/04/2025" in content
+    assert "24.000 euros" in content
+    assert "exoneración o moderación" in content.lower()
+
+    # Trazabilidad temporal explícita (fecha de actualización consolidada y consulta)
+    assert "actualizado el" in content.lower()
+    assert "consultado el" in content.lower() or "consultada el" in content.lower()
+
+
+@pytest.mark.asyncio
+async def test_lec_costs_temporal_traceability_in_metadata_and_block():
+    """Verifica trazabilidad temporal en get_law_metadata y get_law_text_block con LEC art. 394."""
+    client = MagicMock()
+
+    lec_meta = {
+        "data": {
+            "identificador": "BOE-A-2000-323",
+            "titulo": "Ley 1/2000, de 7 de enero, de Enjuiciamiento Civil.",
+            "fecha_publicacion": "20000108",
+            "fecha_vigencia": "20010108",
+            "fecha_actualizacion": "20261130T134005Z",
+            "departamento": {"codigo": "7723", "texto": "Jefatura del Estado"},
+            "rango": {"codigo": "1300", "texto": "Ley"},
+            "estatus_derogacion": "N",
+            "vigencia_agotada": "N",
+            "estado_consolidacion": {"codigo": "3", "texto": "Finalizado"},
+            "url_html_consolidada": "https://www.boe.es/buscar/act.php?id=BOE-A-2000-323",
+        }
+    }
+
+    lec_a394 = {
+        "data": {
+            "bloque": {
+                "id": "a394",
+                "tipo": "precepto",
+                "titulo": "Artículo 394",
+                "version": [
+                    {
+                        "id_norma": "BOE-A-2025-76",
+                        "fecha_publicacion": "20250103",
+                        "fecha_vigencia": "20250403",
+                        "contenido_html": (
+                            "<p>Las pretensiones inestimables se valorarán en 24.000 euros.</p>"
+                        ),
+                    },
+                    {
+                        "id_norma": "BOE-A-2001-24625",
+                        "fecha_publicacion": "20011227",
+                        "fecha_vigencia": "20020101",
+                        "contenido_html": (
+                            "<p>Las pretensiones inestimables se valorarán en 18.000 euros.</p>"
+                        ),
+                    },
+                ],
+            }
+        }
+    }
+
+    async def fake_get_law(law_id, section):
+        if section == "metadatos":
+            return lec_meta
+        if section == "texto/bloque/a394":
+            return lec_a394
+        return {"data": None}
+
+    client.get_law_by_id = AsyncMock(side_effect=fake_get_law)
+    tools = LegislationTools(client)
+
+    # Metadatos deben mostrar la fecha de última actualización consolidada
+    meta_text = (await tools.get_law_metadata({"law_id": "BOE-A-2000-323"}))[0].text
+    assert "Última actualización consolidada:** 30/11/2026" in meta_text
+
+    # Versión actual del bloque distingue fecha_vigencia vs fecha_publicacion y norma modificadora
+    current_text = (
+        await tools.get_law_text_block({"law_id": "BOE-A-2000-323", "block_id": "a394"})
+    )[0].text
+    assert "en vigor desde 03/04/2025" in current_text
+    assert "publicada el 03/01/2025" in current_text
+    assert "BOE-A-2025-76" in current_text
+    assert "24.000 euros" in current_text
+    assert "(pub. 03/01/2025)" in current_text
+
+    # Consulta point-in-time anterior al 03/04/2025 devuelve la redacción de 18.000 euros
+    hist_text = (
+        await tools.get_law_text_block(
+            {"law_id": "BOE-A-2000-323", "block_id": "a394", "date": "20240101"}
+        )
+    )[0].text
+    assert "18.000 euros" in hist_text
+    assert "24.000 euros" not in hist_text
+    assert "01/01/2002" in hist_text
+
+

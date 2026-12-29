@@ -400,8 +400,8 @@ python -m mcp_boe.server --mode diagnose
 
 Consulta la guía completa en [docs/ejemplos-juridicos.md](docs/ejemplos-juridicos.md) (también accesible desde clientes MCP mediante el recurso `boe://legal-guide`), donde encontrarás:
 
-- **Formato de cita recomendado** (título, `BOE-A-...`, artículo/bloque, fecha de versión, enlace oficial y aviso informativo).
-- **Ejemplos verificados**: norma vigente (`BOE-A-1978-31229`, art. 14 CE), contraste vigente vs. derogada (`BOE-A-2018-16673` frente a `BOE-A-1999-23750`) y ejemplo negativo (no inventar plazos ausentes).
+- **Formato de cita recomendado** (título, `BOE-A-...`, artículo/bloque, fecha de vigencia, fecha de versión consolidada/consulta, enlace oficial y aviso informativo).
+- **Ejemplos verificados**: norma vigente (`BOE-A-1978-31229`, art. 14 CE), contraste vigente vs. derogada (`BOE-A-2018-16673` frente a `BOE-A-1999-23750`), ejemplo procesal de costas en la LEC (`BOE-A-2000-323`, arts. 394 y 245 con la reforma de la LO 1/2025 y consulta *point-in-time*) y ejemplo negativo (no inventar plazos ausentes).
 - **Checklist antes de citar** (vigencia en la fecha relevante, literalidad, transitorias/modificaciones, contraste oficial y ausencia de datos de clientes o expedientes).
 
 ## 🐛 Solución de problemas
