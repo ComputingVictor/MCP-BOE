@@ -96,6 +96,7 @@ packages = ["src/mcp_boe"]
 [tool.hatch.build.targets.sdist]
 include = [
     "/src",
+    "/docs",
     "/tests",
     "/README.md",
     "/LICENSE",

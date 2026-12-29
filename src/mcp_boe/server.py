@@ -195,8 +195,10 @@ class BOEMCPServer:
                                     "Por favor:\n"
                                     "1. Usa `search_consolidated_legislation` para encontrar las normas relevantes.\n"
                                     "2. Para las 2-3 más relevantes, usa `get_consolidated_law` para obtener sus metadatos y análisis.\n"
-                                    "3. Presenta un resumen claro con: título, fecha de publicación, estado de vigencia y enlace al BOE.\n"
-                                    "4. Indica si alguna norma ha sido modificada o derogada recientemente."
+                                    "3. Presenta un resumen claro con: título, identificador BOE-A, fecha de publicación, estado de vigencia y enlace oficial al BOE.\n"
+                                    "4. Indica si alguna norma ha sido modificada o derogada (y con qué fecha o salvedades).\n"
+                                    "5. No inventes artículos, plazos ni requisitos que no figuren literalmente en el texto recuperado.\n"
+                                    "6. Advierte que el texto consolidado del BOE es meramente informativo y carece de valor jurídico oficial."
                                 ),
                             ),
                         )
@@ -220,7 +222,8 @@ class BOEMCPServer:
                                     "3. Usa `find_related_laws` para identificar normas que la modifican o derogan.\n"
                                     "4. Presenta un informe estructurado con: datos básicos, estado actual, "
                                     "materias que regula, historial de modificaciones y estructura.\n"
-                                    "5. Señala si la consolidación está actualizada o si hay cambios pendientes."
+                                    "5. Señala si la consolidación está actualizada o si hay cambios pendientes.\n"
+                                    "6. Cita siempre el identificador BOE-A, bloque exacto y enlace oficial, sin inventar plazos ni contenido ausente, e incluye la advertencia de que el texto consolidado es meramente informativo y debe contrastarse con la publicación oficial del BOE."
                                 ),
                             ),
                         )
@@ -269,7 +272,7 @@ class BOEMCPServer:
                                     f"2. Usa `get_consolidated_law` para obtener los metadatos de `{id2}`.\n"
                                     f"3. Usa `find_related_laws` en cada una para ver si existe relación directa entre ellas.\n"
                                     "4. Elabora una tabla comparativa con: rango normativo, fecha, departamento, estado de vigencia.\n"
-                                    "5. Explica si una modifica, complementa o deroga a la otra, y en qué aspectos."
+                                    "5. Explica si una modifica, complementa o deroga a la otra (incluyendo fecha de efectos y excepciones o disposiciones transitorias), sin inventar contenido ausente y recordando que el texto consolidado del BOE es meramente informativo."
                                 ),
                             ),
                         )
@@ -294,6 +297,12 @@ class BOEMCPServer:
                     name="Estado del servicio",
                     description="Estado actual de la conectividad con la API del BOE",
                     mimeType="text/plain",
+                ),
+                types.Resource(
+                    uri=AnyUrl("boe://legal-guide"),
+                    name="Guía de uso jurídico y advertencias del BOE",
+                    description="Formato de cita recomendado, ejemplos verificados y advertencia sobre texto consolidado informativo",
+                    mimeType="text/markdown",
                 ),
             ]
 
@@ -338,6 +347,8 @@ class BOEMCPServer:
             return self._get_help_content()
         if uri == "boe://status":
             return await self._get_status_content()
+        if uri == "boe://legal-guide":
+            return self._get_legal_guide_content()
 
         # Plantillas dinámicas
         if uri.startswith("boe://law/"):
@@ -437,6 +448,7 @@ class BOEMCPServer:
 
 - `boe://help` — Esta guía
 - `boe://status` — Estado de conectividad con la API del BOE
+- `boe://legal-guide` — Ejemplos jurídicos verificados, formato de cita y advertencias de texto consolidado
 - `boe://law/{law_id}` — Metadatos y análisis de una norma
 - `boe://law/{law_id}/block/{block_id}` — Bloque concreto de una norma
 - `boe://summary/{date}` — Sumario diario del BOE
@@ -448,6 +460,32 @@ class BOEMCPServer:
 - **IDs:** `BOE-A-YYYY-NNNNN` (ej: `BOE-A-2015-10566`)
 - **Secciones:** `1` (Disposiciones generales), `2A` (Nombramientos), `2B` (Oposiciones), `3` (Otras disposiciones), `4` (Justicia), `5` (Anuncios)
 """
+
+    def _get_legal_guide_content(self) -> str:
+        """Devuelve la guía de uso jurídico y advertencias del texto consolidado."""
+        from pathlib import Path
+
+        # Buscar docs/ejemplos-juridicos.md relativo al repositorio si está disponible
+        candidates = [
+            Path(__file__).resolve().parents[2] / "docs" / "ejemplos-juridicos.md",
+            Path.cwd() / "docs" / "ejemplos-juridicos.md",
+        ]
+        for path in candidates:
+            if path.is_file():
+                return path.read_text(encoding="utf-8")
+
+        return (
+            "# ⚖️ Advertencias de uso jurídico del texto consolidado del BOE\n\n"
+            "El texto consolidado del BOE es **meramente informativo**, **carece de valor jurídico** "
+            "y solo refleja modificaciones y derogaciones expresas "
+            "(https://www.boe.es/datosabiertos/faq/consolidada.php).\n\n"
+            "Antes de citar una norma:\n"
+            "1. Verifica vigencia en la fecha relevante y posibles derogaciones o transitorias.\n"
+            "2. Cita norma, identificador `BOE-A-...`, artículo/bloque exacto, fecha de consulta y enlace oficial.\n"
+            "3. No inventes plazos, sanciones ni requisitos ausentes en el texto literal.\n"
+            "4. Contrasta con la publicación oficial del BOE para escritos o asesoramiento.\n"
+            "5. No incluyas datos personales de clientes ni expedientes en las consultas.\n"
+        )
 
     async def _get_status_content(self) -> str:
         """Genera el contenido de estado del servicio."""

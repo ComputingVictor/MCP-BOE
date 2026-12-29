@@ -32,6 +32,7 @@ Un servidor MCP que permite a Claude y otros LLMs acceder a la API oficial del B
 - [Lectura de PDFs](#-lectura-de-pdfs)
 - [Variables de entorno](#-variables-de-entorno)
 - [Ejemplos de uso](#-ejemplos-de-uso)
+- [Uso jurídico y advertencias del texto consolidado](#%EF%B8%8F-uso-jurídico-y-advertencias-del-texto-consolidado)
 - [Solución de problemas](#-solución-de-problemas)
 - [Estructura del proyecto](#-estructura-del-proyecto)
 
@@ -266,6 +267,7 @@ Límites aplicados: documentos de hasta **10 MB** y **80.000 caracteres** de tex
 
 - `boe://help` — Guía resumida de todas las herramientas y códigos
 - `boe://status` — Estado de conectividad con la API del BOE
+- `boe://legal-guide` — Ejemplos jurídicos verificados, formato de cita y advertencias sobre texto consolidado
 - `boe://law/{law_id}` — Metadatos y análisis de una norma consolidada
 - `boe://law/{law_id}/block/{block_id}` — Bloque/artículo específico de una norma
 - `boe://summary/{date}` — Sumario diario del BOE (`AAAAMMDD`)
@@ -392,6 +394,16 @@ asyncio.run(main())
 python -m mcp_boe.server --mode diagnose
 ```
 
+## ⚖️ Uso jurídico y advertencias del texto consolidado
+
+> **Aviso importante:** Según advierte la propia Agencia Estatal BOE ([FAQ Legislación Consolidada](https://www.boe.es/datosabiertos/faq/consolidada.php)), el **texto consolidado** tiene carácter **meramente informativo**, **carece de valor jurídico** y solo refleja modificaciones y derogaciones expresas. Para fines jurídicos (escritos, dictámenes o asesoramiento), contrasta siempre con la **publicación oficial** del BOE.
+
+Consulta la guía completa en [docs/ejemplos-juridicos.md](docs/ejemplos-juridicos.md) (también accesible desde clientes MCP mediante el recurso `boe://legal-guide`), donde encontrarás:
+
+- **Formato de cita recomendado** (título, `BOE-A-...`, artículo/bloque, fecha de versión, enlace oficial y aviso informativo).
+- **Ejemplos verificados**: norma vigente (`BOE-A-1978-31229`, art. 14 CE), contraste vigente vs. derogada (`BOE-A-2018-16673` frente a `BOE-A-1999-23750`) y ejemplo negativo (no inventar plazos ausentes).
+- **Checklist antes de citar** (vigencia en la fecha relevante, literalidad, transitorias/modificaciones, contraste oficial y ausencia de datos de clientes o expedientes).
+
 ## 🐛 Solución de problemas
 
 ### El servidor no aparece en Claude Desktop
@@ -440,6 +452,8 @@ MCP-BOE/
 │   └── utils/
 │       ├── formatting.py       # Limpieza HTML/tablas, fechas ES, diffs y anotaciones MCP
 │       └── http_client.py      # Cliente HTTP asíncrono con caché TTL, rate limit y reintentos
+├── docs/
+│   └── ejemplos-juridicos.md   # Ejemplos jurídicos verificados y advertencias de uso
 ├── examples/
 │   └── basic_usage.py
 ├── tests/
