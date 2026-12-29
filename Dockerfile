@@ -3,8 +3,8 @@ FROM python:3.12-slim
 # Instalar uv desde la imagen oficial
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 
-# Usuario no-root (UID 1000 requerido por Hugging Face Spaces)
-RUN useradd -m -u 1000 appuser
+# Usuario no-root con permisos sobre /app
+RUN useradd -m -u 1000 appuser && mkdir -p /app && chown appuser:appuser /app
 
 WORKDIR /app
 
@@ -26,4 +26,4 @@ RUN uv sync --frozen --no-dev
 
 EXPOSE 7860
 
-CMD ["sh", "-c", "uv run --no-dev mcp-boe --transport streamable-http --host ${MCP_HOST:-0.0.0.0} --port ${PORT:-7860}"]
+CMD ["sh", "-c", "/app/.venv/bin/mcp-boe --transport streamable-http --host ${MCP_HOST:-0.0.0.0} --port ${PORT:-7860}"]
