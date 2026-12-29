@@ -456,11 +456,13 @@ class BOEHTTPClient:
         if section:
             endpoint += f"/{section}"
 
-        # /texto y /texto/bloque/<id> solo funcionan con XML; el resto responde JSON
+        # /texto, /texto/bloque/<id> y /metadata-eli solo funcionan con XML; el resto responde JSON
         if section == "texto":
             result = await self._get_law_texto(endpoint)
         elif section and section.startswith("texto/bloque/"):
             result = await self._get_law_bloque(endpoint)
+        elif section == "metadata-eli":
+            result = await self.get(endpoint=endpoint, accept_format="application/xml")
         else:
             response = await self.get(endpoint=endpoint)
             # La API devuelve data como lista con un elemento; normalizamos a dict
@@ -659,6 +661,86 @@ class BOEHTTPClient:
                 }
             }
         }
+
+    async def get_diario_document_xml(self, boe_id: str) -> Dict[str, Any]:
+        """Obtiene metadatos y texto HTML de cualquier documento del Diario BOE vía xml.php.
+
+        Sirve como fallback para disposiciones que NO están en Legislación Consolidada
+        (p. ej. decretos de convocatoria electoral, nombramientos, ceses, resoluciones
+        puntuales o anuncios).
+        """
+        from lxml import etree
+
+        clean_id = boe_id.strip().upper()
+        if not re.match(r"^(BOE|BORME)-[A-Z]-\d{4}-\d{1,5}$", clean_id):
+            raise ValueError(f"Identificador BOE inválido: {boe_id}")
+
+        cache_key = f"diario_xml:{clean_id}"
+        if self.enable_cache:
+            hit, cached = self._cache.get(cache_key)
+            if hit:
+                return cached
+
+        url = f"https://www.boe.es/diario_boe/xml.php?id={clean_id}"
+        response = await self._make_request(
+            method="GET",
+            url=url,
+            headers={"Accept": "application/xml, text/xml;q=0.9"},
+        )
+
+        try:
+            parser = etree.XMLParser(resolve_entities=False, no_network=True)
+            root = etree.fromstring(response.text.encode("utf-8"), parser=parser)
+        except etree.XMLSyntaxError as e:
+            raise APIError(codigo=500, mensaje=f"Error parseando XML del Diario BOE: {e}")
+
+        metadatos_el = root.find("metadatos")
+        if metadatos_el is None:
+            metadatos_el = root.find(".//metadatos")
+        if metadatos_el is None or root.find("error") is not None:
+            raise APIError(codigo=404, mensaje=f"Documento {clean_id} no encontrado en Diario BOE")
+
+        def _text(tag: str) -> str:
+            val = metadatos_el.findtext(tag)
+            return val.strip() if val else ""
+
+        metadatos = {
+            "identificador": _text("identificador") or clean_id,
+            "titulo": _text("titulo"),
+            "departamento": _text("departamento"),
+            "rango": _text("rango"),
+            "fecha_disposicion": _text("fecha_disposicion"),
+            "numero_oficial": _text("numero_oficial"),
+            "fecha_publicacion": _text("fecha_publicacion"),
+            "diario": _text("diario") or "Boletín Oficial del Estado",
+            "diario_numero": _text("diario_numero"),
+            "seccion": _text("seccion"),
+            "pagina_inicial": _text("pagina_inicial"),
+            "pagina_final": _text("pagina_final"),
+            "url_pdf": _text("url_pdf"),
+            "url_html": f"https://www.boe.es/diario_boe/txt.php?id={clean_id}",
+            "url_xml": url,
+            "fecha_actualizacion": (root.get("fecha_actualizacion") or "").strip(),
+        }
+
+        texto_el = root.find("texto")
+        partes_html: list[str] = []
+        if texto_el is not None:
+            for child in texto_el:
+                try:
+                    partes_html.append(etree.tostring(child, encoding="unicode", with_tail=True))
+                except Exception:
+                    pass
+
+        result = {
+            "data": {
+                "metadatos": metadatos,
+                "texto_html": "".join(partes_html),
+            }
+        }
+        if self.enable_cache:
+            self._cache.set(cache_key, result, self.TTL_LAW_DATA)
+        return result
 
     def _summary_ttl(self, date: str) -> float:
         """TTL más largo para fechas pasadas (inmutables) que para hoy."""

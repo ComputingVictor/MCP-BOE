@@ -167,6 +167,97 @@ async def test_read_boe_pdf_start_page_out_of_range(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_read_boe_document_ignores_nested_analisis_texto_and_reads_root_texto():
+    """Regresión: en xml.php del BOE existe <analisis><referencias>...<texto> antes del <texto> raíz."""
+    xml_with_analisis = """<?xml version="1.0" encoding="UTF-8"?>
+    <documento fecha_actualizacion="20261029114519">
+      <metadatos>
+        <identificador>BOE-A-2026-20742</identificador>
+        <titulo>Real Decreto 806/2026, de 5 de octubre, de disolución del Congreso y del Senado.</titulo>
+        <departamento>Jefatura del Estado</departamento>
+        <rango>Real Decreto</rango>
+        <fecha_publicacion>20261006</fecha_publicacion>
+      </metadatos>
+      <analisis>
+        <referencias>
+          <anteriores>
+            <anterior><texto>el art. 42.1 de la Ley Orgánica 5/1985</texto></anterior>
+          </anteriores>
+        </referencias>
+      </analisis>
+      <texto>
+        <p class="articulo">Artículo 1. Disolución de las Cortes Generales.</p>
+        <p class="parrafo">Quedan disueltos el Congreso de los Diputados y el Senado.</p>
+      </texto>
+    </documento>
+    """
+    tools = DocumentTools()
+    tools._download_xml = AsyncMock(return_value=xml_with_analisis)
+    tools.read_boe_pdf = AsyncMock(side_effect=AssertionError("No debe caer a PDF cuando el XML tiene <texto> raíz"))
+
+    res = await tools.read_boe_document({"source": "BOE-A-2026-20742"})
+    text = res[0].text
+    assert "BOE-A-2026-20742" in text
+    assert "Artículo 1. Disolución de las Cortes Generales." in text
+    assert "Quedan disueltos el Congreso de los Diputados y el Senado." in text
+    assert "Fuente XML:" in text
+
+
+@pytest.mark.asyncio
+async def test_get_law_metadata_and_consolidated_law_fallback_to_diario_xml_on_404():
+    """Cuando /legislacion-consolidada devuelve 404 (ej. RD 806/2026), hace fallback a Diario BOE xml.php."""
+    import httpx
+    from mcp_boe.models.boe_models import APIError
+    from mcp_boe.tools.legislation import LegislationTools
+    from mcp_boe.utils.http_client import BOEHTTPClient
+
+    diario_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <documento fecha_actualizacion="20261029114519">
+      <metadatos>
+        <identificador>BOE-A-2026-20742</identificador>
+        <titulo>Real Decreto 806/2026, de 5 de octubre, de disolución del Congreso y del Senado.</titulo>
+        <departamento>Jefatura del Estado</departamento>
+        <rango>Real Decreto</rango>
+        <fecha_disposicion>20261005</fecha_disposicion>
+        <numero_oficial>806/2026</numero_oficial>
+        <fecha_publicacion>20261006</fecha_publicacion>
+        <diario>Boletín Oficial del Estado</diario>
+        <diario_numero>248</diario_numero>
+        <seccion>1</seccion>
+        <pagina_inicial>130564</pagina_inicial>
+        <pagina_final>130567</pagina_final>
+        <url_pdf>https://www.boe.es/boe/dias/2026/10/06/pdfs/BOE-A-2026-20742.pdf</url_pdf>
+      </metadatos>
+      <texto>
+        <p class="articulo">Artículo 1. Disolución.</p>
+        <p class="parrafo">Quedan disueltos el Congreso de los Diputados y el Senado.</p>
+      </texto>
+    </documento>
+    """
+
+    client = BOEHTTPClient(enable_cache=False)
+    client.get_law_by_id = AsyncMock(side_effect=APIError(codigo=404, mensaje="Error HTTP 404"))
+    client._make_request = AsyncMock(return_value=httpx.Response(200, text=diario_xml))
+
+    tools = LegislationTools(client)
+
+    meta = (await tools.get_law_metadata({"law_id": "BOE-A-2026-20742"}))[0].text
+    assert "Real Decreto 806/2026" in meta
+    assert "Documento del Diario del BOE (no consolidado)" in meta
+    assert "06 de octubre de 2026" in meta
+    assert "248" in meta
+    assert "BOE-A-2026-20742.pdf" in meta
+
+    full = (
+        await tools.get_consolidated_law(
+            {"law_id": "BOE-A-2026-20742", "include_full_text": True}
+        )
+    )[0].text
+    assert "Artículo 1. Disolución." in full
+    assert "Quedan disueltos el Congreso de los Diputados y el Senado." in full
+
+
+@pytest.mark.asyncio
 async def test_resolve_url_uses_injected_http_client():
     mock_client = MagicMock()
     mock_client.get_law_by_id = AsyncMock(

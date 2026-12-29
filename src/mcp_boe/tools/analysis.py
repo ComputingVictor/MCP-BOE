@@ -199,7 +199,7 @@ class AnalysisTools:
 
         for bloque in bloques:
             block_id = bloque.get('id', 'N/A')
-            titulo = bloque.get('titulo', 'Sin título')
+            titulo = (bloque.get('titulo') or '').strip() or block_id
             tipo = bloque.get('tipo', 'desconocido')
             emoji = tipo_emojis.get(tipo, '📌')
 
@@ -415,7 +415,7 @@ class AnalysisTools:
         grupos: Dict[str, List[Dict]] = {}
         for bloque in bloques:
             block_id = bloque.get('id', 'N/A')
-            titulo = bloque.get('titulo', 'Sin título')
+            titulo = (bloque.get('titulo') or '').strip() or block_id
             fecha = bloque.get('fecha_actualizacion', '')
 
             # Determinar grupo
@@ -491,18 +491,78 @@ class AnalysisTools:
 
     def _normalize_reference(self, text: str) -> Dict[str, Any]:
         """Aplica patrones regex para normalizar una referencia a norma/BOE."""
-        # 1. BOE ID directo
-        m = re.search(r'BOE-[A-Z]-\d{4}-\d{1,5}', text)
+        # 1. BOE / BORME ID directo
+        m = re.search(r'(?:BOE|BORME)-[A-Z]-\d{4}-\d{1,5}', text, re.IGNORECASE)
         if m:
+            boe_id = m.group(0).upper()
             return {
                 'type': 'law',
-                'law_id': m.group(0),
-                'normalized_string': m.group(0),
+                'law_id': boe_id,
+                'normalized_string': boe_id,
             }
 
-        # 2. Ley Orgánica X/YYYY o Ley X/YYYY
+        # 2. Real Decreto-ley / Real Decreto Legislativo / Real Decreto (y abreviaturas RD-ley, RDL, RDLeg, RD)
+        # IMPORTANTE: comprobar ANTES que `Ley` para que "RD-ley 5/2018" no haga match con "ley 5/2018".
         m = re.search(
-            r'Ley\s+(Org[aá]nica\s+)?(\d+)/(\d{4})',
+            r'\b(?:Real\s+Decreto|R\.?\s*D\.?)\s*[- ]?\s*(ley|legislativo)\s+(\d+)/(\d{4})\b',
+            text, re.IGNORECASE
+        )
+        if m:
+            subtipo = m.group(1).lower()
+            numero, anio = m.group(2), m.group(3)
+            tipo = "Real Decreto-ley" if subtipo == "ley" else "Real Decreto Legislativo"
+            return {
+                'type': 'law',
+                'normalized_string': f"{tipo} {numero}/{anio}",
+                'number': numero,
+                'year': anio,
+            }
+
+        m = re.search(
+            r'\b(RDLeg|RDL)\s+(\d+)/(\d{4})\b',
+            text, re.IGNORECASE
+        )
+        if m:
+            sigla = m.group(1).lower()
+            numero, anio = m.group(2), m.group(3)
+            tipo = "Real Decreto Legislativo" if sigla == "rdleg" else "Real Decreto-ley"
+            return {
+                'type': 'law',
+                'normalized_string': f"{tipo} {numero}/{anio}",
+                'number': numero,
+                'year': anio,
+            }
+
+        m = re.search(
+            r'\b(?:Real\s+Decreto|R\.?\s*D\.?)\s+(\d+)/(\d{4})\b',
+            text, re.IGNORECASE
+        )
+        if m:
+            numero, anio = m.group(1), m.group(2)
+            return {
+                'type': 'law',
+                'normalized_string': f"Real Decreto {numero}/{anio}",
+                'number': numero,
+                'year': anio,
+            }
+
+        # 3. Ley Orgánica X/YYYY (o LO X/YYYY) y Ley X/YYYY
+        m = re.search(
+            r'\bL\.?\s*O\.?\s+(\d+)/(\d{4})\b',
+            text, re.IGNORECASE
+        )
+        if m:
+            numero, anio = m.group(1), m.group(2)
+            return {
+                'type': 'law',
+                'normalized_string': f"Ley Orgánica {numero}/{anio}",
+                'number': numero,
+                'year': anio,
+                'is_organic': True,
+            }
+
+        m = re.search(
+            r'(?<!-)\bLey\s+(Org[aá]nica\s+)?(\d+)/(\d{4})\b',
             text, re.IGNORECASE
         )
         if m:
@@ -515,23 +575,6 @@ class AnalysisTools:
                 'number': numero,
                 'year': anio,
                 'is_organic': bool(m.group(1)),
-            }
-
-        # 3. Real Decreto-ley / Real Decreto Legislativo / Real Decreto
-        m = re.search(
-            r'Real\s+Decreto(-ley|-legislativo)?\s+(\d+)/(\d{4})',
-            text, re.IGNORECASE
-        )
-        if m:
-            sufijo = (m.group(1) or '').replace('-', '-').strip('-').capitalize()
-            tipo = f"Real Decreto{('-' + sufijo) if sufijo else ''}"
-            numero, anio = m.group(2), m.group(3)
-            norm = f"{tipo} {numero}/{anio}"
-            return {
-                'type': 'law',
-                'normalized_string': norm,
-                'number': numero,
-                'year': anio,
             }
 
         # 4. Orden ministerial: Orden AAA/NNN/YYYY
