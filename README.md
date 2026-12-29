@@ -42,19 +42,19 @@ Un servidor MCP que permite a Claude y otros LLMs acceder a la API oficial del B
 Si no quieres instalar nada en local, puedes conectarte directamente al servidor MCP remoto (transporte **Streamable HTTP**) usando la URL pública:
 
 ```text
-https://computingvictor-mcp-boe.hf.space/mcp
+https://mcp-boe.onrender.com/mcp
 ```
 
 > **Nota:** Para uso intensivo o privacidad con tu propia IP, sigue disponible la instalación local por `stdio` más abajo.
 
 ### Claude.ai (Web / Escritorio / Móvil)
 1. Abre **Ajustes → Conectores → Añadir conector personalizado**.
-2. Pega la URL `https://computingvictor-mcp-boe.hf.space/mcp`.
+2. Pega la URL `https://mcp-boe.onrender.com/mcp`.
 3. Guarda sin autenticación y actívalo en tu conversación.
 
 ### ChatGPT (Web / App)
 1. Abre **Configuración → Aplicaciones / Conectores → Añadir servidor MCP**.
-2. Introduce la URL `https://computingvictor-mcp-boe.hf.space/mcp` (sin autenticación).
+2. Introduce la URL `https://mcp-boe.onrender.com/mcp` (sin autenticación).
 3. Guarda y ya podrás consultar legislación consolidada, sumarios y PDFs del BOE directamente en el chat.
 
 ### Cursor / Claude Code / VS Code
@@ -64,7 +64,7 @@ Añade el servidor remoto en tu archivo de configuración MCP:
 {
   "mcpServers": {
     "mcp-boe": {
-      "url": "https://computingvictor-mcp-boe.hf.space/mcp"
+      "url": "https://mcp-boe.onrender.com/mcp"
     }
   }
 }
