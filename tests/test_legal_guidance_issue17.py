@@ -297,3 +297,64 @@ async def test_case2_vigente_vs_derogada_lopdgdd_and_lopd_1999():
     assert "BOE-A-2018-16673" in search_all
     assert "BOE-A-1999-23750" in search_all
     assert "Derogada" in search_all
+
+
+@pytest.mark.asyncio
+async def test_real_boe_api_wrapped_analisis_unwraps_references_and_materias():
+    """Regresión: la API real del BOE envuelve /analisis en [{"posterior": [...]}] y [{"materia": {...}}]."""
+    client = BOEHTTPClient(enable_cache=False)
+    client.get = AsyncMock(return_value={
+        "status": {"code": "200", "text": "ok"},
+        "data": [
+            {
+                "materias": [
+                    {"materia": {"codigo": "6000", "texto": "Registro General de Protección de Datos"}}
+                ],
+                "notas": [
+                    {"nota": {"texto": "Nota oficial de vigencia."}}
+                ],
+                "referencias": {
+                    "anteriores": [
+                        {
+                            "anterior": [
+                                {
+                                    "id_norma": "BOE-A-1992-24189",
+                                    "relacion": {"codigo": "210", "texto": "DEROGA"},
+                                    "texto": "la Ley Orgánica 5/1992, de 29 de octubre",
+                                }
+                            ]
+                        }
+                    ],
+                    "posteriores": [
+                        {
+                            "posterior": [
+                                {
+                                    "id_norma": "BOE-A-2018-16673",
+                                    "relacion": {"codigo": "210", "texto": "SE DEROGA"},
+                                    "texto": "con las excepciones indicadas, por Ley Orgánica 3/2018, de 5 de diciembre",
+                                }
+                            ]
+                        }
+                    ],
+                },
+            }
+        ],
+    })
+
+    tools = LegislationTools(client)
+    rel = (
+        await tools.find_related_laws(
+            {"law_id": "BOE-A-1999-23750", "relation_type": "derogated_by"}
+        )
+    )[0].text
+    assert "BOE-A-2018-16673" in rel
+    assert "SE DEROGA" in rel
+    assert "Ley Orgánica 3/2018" in rel
+
+    from mcp_boe.tools.auxiliary import AuxiliaryTools
+    client.get_auxiliary_table = AsyncMock(return_value={"data": {"entradas": []}})
+    aux = AuxiliaryTools(client)
+    topics = (await aux.list_topics_for_law({"law_id": "BOE-A-1999-23750"}))[0].text
+    assert "Registro General de Protección de Datos" in topics
+    assert "6000" in topics
+

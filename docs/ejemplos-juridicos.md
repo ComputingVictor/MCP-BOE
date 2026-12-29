@@ -65,8 +65,10 @@ Un error frecuente en LLMs es citar la antigua **LOPD (Ley Orgánica 15/1999)** 
 
 - **Verificación recomendada con MCP-BOE:**
   1. `get_law_metadata({"law_id": "BOE-A-2018-16673"})` → **Ley Orgánica 3/2018**, de 5 de diciembre, de Protección de Datos Personales y garantía de los derechos digitales (**vigente**).
-  2. `get_law_metadata({"law_id": "BOE-A-1999-23750"})` → **Ley Orgánica 15/1999**, de 13 de diciembre, de Protección de Datos de Carácter Personal (**derogada** con efectos de **7 de diciembre de 2018**).
-  3. `find_related_laws({"law_id": "BOE-A-1999-23750", "relation_type": "derogated_by"})` y `get_law_text_block({"law_id": "BOE-A-2018-16673", "block_id": "dd"})` → confirman la derogación y permiten revisar la excepción relativa a la **disposición adicional decimocuarta** de la LO 3/2018 (y el régimen transitorio aplicable).
+  2. `find_related_laws({"law_id": "BOE-A-1999-23750", "relation_type": "derogated_by"})` (o `get_consolidated_law` con `include_analysis: true`) → muestra `SE DEROGA con las excepciones indicadas, por Ley Orgánica 3/2018, de 5 de diciembre` (`BOE-A-2018-16673`).
+  3. `get_law_text_block({"law_id": "BOE-A-2018-16673", "block_id": "dd"})` → permite comprobar el alcance exacto de la derogación (con efectos de **7 de diciembre de 2018**) y la excepción relativa a la **disposición adicional decimocuarta** de la LO 3/2018.
+
+  > ⚠️ **Matiz técnico real de la API del BOE:** en `/metadatos`, `BOE-A-1999-23750` figura con `estatus_derogacion: "N"` precisamente porque la derogación tiene excepciones (no es absoluta). Por eso **no basta con consultar solo `get_law_metadata`**: hay que revisar siempre el análisis jurídico (`find_related_laws` / `get_consolidated_law`) para detectar derogaciones parciales o con salvedades.
 
 - **Comparativa verificada:**
 

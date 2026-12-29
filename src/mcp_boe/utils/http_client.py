@@ -467,11 +467,64 @@ class BOEHTTPClient:
             # para que todos los tools puedan hacer response['data'].get(...) sin cambios.
             if isinstance(response.get("data"), list) and response["data"]:
                 response = {**response, "data": response["data"][0]}
+            if section == "analisis" and isinstance(response.get("data"), dict):
+                response = {**response, "data": self._normalize_analysis_data(response["data"])}
             result = response
 
         if self.enable_cache:
             self._cache.set(cache_key, result, self.TTL_LAW_DATA)
         return result
+
+    @staticmethod
+    def _unwrap_boe_list(raw: Any, inner_key: str) -> list[Any]:
+        """Desenvuelve las listas anidadas que devuelve /analisis en JSON del BOE.
+
+        La API JSON real del BOE envuelve colecciones XML en objetos intermedios, p. ej.:
+        - materias: [{"materia": {"codigo": "...", "texto": "..."}}]
+        - referencias.posteriores: [{"posterior": [{...}, {...}]}]
+        También acepta listas ya planas [{...}, ...] sin modificarlas.
+        """
+        if not raw:
+            return []
+        if isinstance(raw, dict):
+            if inner_key in raw:
+                val = raw[inner_key]
+                return val if isinstance(val, list) else [val]
+            return [raw]
+        if not isinstance(raw, list):
+            return [raw]
+
+        items: list[Any] = []
+        for entry in raw:
+            if isinstance(entry, dict) and inner_key in entry:
+                inner = entry[inner_key]
+                if isinstance(inner, list):
+                    items.extend(inner)
+                elif inner is not None:
+                    items.append(inner)
+            else:
+                items.append(entry)
+        return items
+
+    def _normalize_analysis_data(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Normaliza /analisis del BOE a listas planas de materias, notas y referencias."""
+        normalized = dict(data)
+
+        if "materias" in normalized:
+            normalized["materias"] = self._unwrap_boe_list(normalized["materias"], "materia")
+        if "notas" in normalized:
+            normalized["notas"] = self._unwrap_boe_list(normalized["notas"], "nota")
+
+        referencias = normalized.get("referencias")
+        if isinstance(referencias, dict):
+            ref_norm = dict(referencias)
+            if "anteriores" in ref_norm:
+                ref_norm["anteriores"] = self._unwrap_boe_list(ref_norm["anteriores"], "anterior")
+            if "posteriores" in ref_norm:
+                ref_norm["posteriores"] = self._unwrap_boe_list(ref_norm["posteriores"], "posterior")
+            normalized["referencias"] = ref_norm
+
+        return normalized
 
     async def _get_law_texto(self, endpoint: str) -> Dict[str, Any]:
         """Obtiene y normaliza el texto de una norma desde XML.
