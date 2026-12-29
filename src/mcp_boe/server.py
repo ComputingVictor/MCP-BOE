@@ -571,12 +571,76 @@ class BOEMCPServer:
 # FUNCIONES DE ENTRADA
 # ============================================================================
 
-def main():
-    """Función principal del programa."""
+def _build_arg_parser():
+    """Construye el parser de argumentos CLI del servidor MCP BOE."""
+    import argparse
+    import os
+
+    default_transport = os.getenv("MCP_TRANSPORT", "stdio")
+    default_host = os.getenv("MCP_HOST", "0.0.0.0")
+    default_port = int(os.getenv("PORT", "8000"))
+
+    parser = argparse.ArgumentParser(description="Servidor MCP para el BOE")
+    parser.add_argument(
+        "--mode",
+        choices=["server", "test", "diagnose"],
+        default="server",
+        help="Modo de operación (default: server)",
+    )
+    parser.add_argument(
+        "--transport",
+        choices=["stdio", "streamable-http"],
+        default=default_transport if default_transport in ("stdio", "streamable-http") else "stdio",
+        help="Transporte MCP: stdio (local) o streamable-http (remoto)",
+    )
+    parser.add_argument(
+        "--host",
+        default=default_host,
+        help="Host de escucha para streamable-http (default: MCP_HOST o 0.0.0.0)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=default_port,
+        help="Puerto de escucha para streamable-http (default: PORT o 8000)",
+    )
+    parser.add_argument(
+        "--config",
+        action="store_true",
+        help="Usar configuración avanzada (activada por defecto)",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None):
+    """Función principal del programa (soporta stdio local y streamable-http remoto)."""
+    try:
+        parser = _build_arg_parser()
+        args = parser.parse_args(argv)
+    except (SystemExit, ValueError):
+        # Si se llama con --help o error en entorno sin stdout interactivo, propagar SystemExit normal
+        raise
+
+    if args.mode == "test":
+        run_test()
+        return
+    if args.mode == "diagnose":
+        run_diagnostics()
+        return
+
     config = BOEMCPConfig()
     config.configure_logging()
-    logger.info(f"Iniciando MCP BOE Server v0.1.0 (timeout: {config.http_timeout}s, retries: {config.max_retries})")
 
+    if args.transport == "streamable-http":
+        from .http_server import run_http_server
+
+        run_http_server(host=args.host, port=args.port, config=config)
+        return
+
+    logger.info(
+        f"Iniciando MCP BOE Server v0.1.0 (stdio, timeout: {config.http_timeout}s, "
+        f"retries: {config.max_retries})"
+    )
     server = BOEMCPServerWithConfig(config)
     server.run()
 
@@ -777,33 +841,4 @@ def run_diagnostics():
 # ============================================================================
 
 if __name__ == "__main__":
-    import argparse
-    
-    try:
-        parser = argparse.ArgumentParser(description="Servidor MCP para el BOE")
-        parser.add_argument(
-            "--mode", 
-            choices=["server", "test", "diagnose"],
-            default="server",
-            help="Modo de operación"
-        )
-        parser.add_argument(
-            "--config",
-            action="store_true",
-            help="Usar configuración avanzada"
-        )
-        
-        args = parser.parse_args()
-        
-        if args.mode == "server":
-            if args.config:
-                main_with_config()
-            else:
-                main()
-        elif args.mode == "test":
-            run_test()
-        elif args.mode == "diagnose":
-            run_diagnostics()
-    except (SystemExit, ValueError):
-        # Manejar errores de argparse cuando stdout está cerrado
-        main()
+    main()
