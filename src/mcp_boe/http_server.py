@@ -7,14 +7,19 @@ Claude Code, Cursor, VS Code y cualquier cliente MCP remoto.
 """
 
 import contextlib
+import inspect
 import logging
 import os
 from collections.abc import AsyncIterator
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 import uvicorn
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
-from mcp.server.transport_security import TransportSecuritySettings
+
+try:
+    from mcp.server.transport_security import TransportSecuritySettings
+except ImportError:  # mcp < 1.10 (p. ej. mcp==1.8.1 en Gradio Spaces)
+    TransportSecuritySettings = None  # type: ignore[assignment,misc]
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
@@ -64,21 +69,27 @@ def create_http_app(
         allowed_origins if allowed_origins is not None else _parse_csv_env("MCP_ALLOWED_ORIGINS")
     )
 
-    if hosts or origins:
-        security_settings = TransportSecuritySettings(
-            enable_dns_rebinding_protection=True,
-            allowed_hosts=hosts,
-            allowed_origins=origins,
-        )
-    else:
-        security_settings = TransportSecuritySettings(enable_dns_rebinding_protection=False)
+    manager_kwargs: Dict[str, Any] = {
+        "app": boe_server.server,
+        "json_response": True,
+        "stateless": True,
+    }
 
-    session_manager = StreamableHTTPSessionManager(
-        app=boe_server.server,
-        json_response=True,
-        stateless=True,
-        security_settings=security_settings,
-    )
+    if (
+        TransportSecuritySettings is not None
+        and "security_settings" in inspect.signature(StreamableHTTPSessionManager.__init__).parameters
+    ):
+        if hosts or origins:
+            security_settings = TransportSecuritySettings(
+                enable_dns_rebinding_protection=True,
+                allowed_hosts=hosts,
+                allowed_origins=origins,
+            )
+        else:
+            security_settings = TransportSecuritySettings(enable_dns_rebinding_protection=False)
+        manager_kwargs["security_settings"] = security_settings
+
+    session_manager = StreamableHTTPSessionManager(**manager_kwargs)
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
