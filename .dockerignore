@@ -1,0 +1,13 @@
+.git
+.github
+.venv
+.pytest_cache
+.mypy_cache
+.claude
+__pycache__
+*.pyc
+tests
+examples
+rest_api_wrapper.py
+claude_mcp_config*.json
+.DS_Store

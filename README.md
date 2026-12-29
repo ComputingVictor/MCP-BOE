@@ -24,7 +24,8 @@ Un servidor MCP que permite a Claude y otros LLMs acceder a la API oficial del B
 
 ## 📋 Tabla de Contenidos
 
-- [Instalación](#-instalación)
+- [Conexión remota rápida (ChatGPT, Claude.ai, Cursor, Claude Code)](#-conexión-remota-rápida-chatgpt-claudeai-cursor-claude-code)
+- [Instalación local](#-instalación)
 - [Configuración con Claude Desktop](#-configuración-con-claude-desktop)
 - [Configuración con Claude Code](#-configuración-con-claude-code)
 - [Prompts disponibles](#-prompts-disponibles)
@@ -35,6 +36,39 @@ Un servidor MCP que permite a Claude y otros LLMs acceder a la API oficial del B
 - [Uso jurídico y advertencias del texto consolidado](#%EF%B8%8F-uso-jurídico-y-advertencias-del-texto-consolidado)
 - [Solución de problemas](#-solución-de-problemas)
 - [Estructura del proyecto](#-estructura-del-proyecto)
+
+## 🌐 Conexión remota rápida (ChatGPT, Claude.ai, Cursor, Claude Code)
+
+Si no quieres instalar nada en local, puedes conectarte directamente al servidor MCP remoto (transporte **Streamable HTTP**) usando la URL pública:
+
+```text
+https://computingvictor-mcp-boe.hf.space/mcp
+```
+
+> **Nota:** Para uso intensivo o privacidad con tu propia IP, sigue disponible la instalación local por `stdio` más abajo.
+
+### Claude.ai (Web / Escritorio / Móvil)
+1. Abre **Ajustes → Conectores → Añadir conector personalizado**.
+2. Pega la URL `https://computingvictor-mcp-boe.hf.space/mcp`.
+3. Guarda sin autenticación y actívalo en tu conversación.
+
+### ChatGPT (Web / App)
+1. Abre **Configuración → Aplicaciones / Conectores → Añadir servidor MCP**.
+2. Introduce la URL `https://computingvictor-mcp-boe.hf.space/mcp` (sin autenticación).
+3. Guarda y ya podrás consultar legislación consolidada, sumarios y PDFs del BOE directamente en el chat.
+
+### Cursor / Claude Code / VS Code
+Añade el servidor remoto en tu archivo de configuración MCP:
+
+```json
+{
+  "mcpServers": {
+    "mcp-boe": {
+      "url": "https://computingvictor-mcp-boe.hf.space/mcp"
+    }
+  }
+}
+```
 
 ## 🛠️ Instalación
 
@@ -323,6 +357,11 @@ Busca el sumario del BOE de hoy y léeme el PDF del primer real decreto que apar
 | `ENABLE_CACHE` | Activa caché TTL en memoria (tablas auxiliares, textos XML y sumarios) | `true` |
 | `RATE_LIMIT_REQUESTS` | Máximo de peticiones HTTP por ventana (`0` para desactivar) | `60` |
 | `RATE_LIMIT_WINDOW` | Duración de la ventana de rate limiting en segundos | `60` |
+| `MCP_TRANSPORT` | Transporte del servidor (`stdio` o `streamable-http`) | `stdio` |
+| `MCP_HOST` | Host de escucha en modo `streamable-http` | `0.0.0.0` |
+| `PORT` | Puerto de escucha en modo `streamable-http` | `8000` (`7860` en Docker) |
+| `MCP_ALLOWED_HOSTS` | Lista separada por comas de hosts permitidos (activa protección DNS rebinding) | *(vacío)* |
+| `MCP_ALLOWED_ORIGINS` | Lista separada por comas de orígenes CORS/Origin permitidos | *(vacío / `*`)* |
 | `LOG_LEVEL` | Nivel de logging (`DEBUG`, `INFO`, `WARNING`, `ERROR`) | `INFO` |
 
 Ejemplo de configuración en Claude Desktop:
@@ -440,7 +479,8 @@ MCP-BOE/
 ├── src/mcp_boe/
 │   ├── __init__.py
 │   ├── __main__.py
-│   ├── server.py               # Servidor MCP: tools, prompts, resources
+│   ├── server.py               # Servidor MCP: tools, prompts, resources y CLI
+│   ├── http_server.py          # Transporte remoto Streamable HTTP (/mcp y /health)
 │   ├── models/
 │   │   └── boe_models.py       # Modelos Pydantic y validadores
 │   ├── tools/
