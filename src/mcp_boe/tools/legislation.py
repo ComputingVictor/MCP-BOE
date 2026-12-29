@@ -7,6 +7,7 @@ y obtener información sobre legislación española consolidada.
 
 import json
 import logging
+import unicodedata
 from typing import Dict, Any, List, Optional, Union
 from datetime import datetime
 
@@ -402,18 +403,21 @@ class LegislationTools:
                 text_mode="title_phrase"
             )
 
-            # Realizar búsqueda.
-            # IMPORTANTE: en la API del BOE los parámetros query-string `from`/`to`
-            # filtran por `fecha_actualizacion` (no por `fecha_publicacion`). Como
-            # `search_query` ya incluye `range.fecha_publicacion` cuando se pasan
-            # fechas, solo enviamos `from`/`to` si NO hay query JSON estructurada.
+            # Cuando se busca por texto/título en la primera página (offset=0), pedimos
+            # una ventana mayor de candidatos para reordenar por relevancia jurídica:
+            # la API del BOE devuelve resultados sin ranking de relevancia (a menudo leyes
+            # autonómicas, órdenes de modelos fiscales o leyes modificadoras primero).
+            rank_term = (title or query or "").strip()
+            should_rank = bool(rank_term) and offset == 0
+            fetch_limit = min(max(limit * 5, 50), 100) if should_rank else limit
+
             has_structured_query = any([query, title, department_code, legal_range_code, matter_code, from_date, to_date])
             logger.info(f"Buscando legislación: query='{query}', limit={limit}")
             
             response = await self.client.search_legislation(
                 query=search_query if has_structured_query else None,
                 offset=offset,
-                limit=limit
+                limit=fetch_limit
             )
 
             # Procesar resultados
@@ -447,7 +451,7 @@ class LegislationTools:
                 resp = await self.client.search_legislation(
                     query=q,
                     offset=offset,
-                    limit=limit
+                    limit=fetch_limit
                 )
                 found = self._extract_results(resp)
                 if not include_derogated:
@@ -475,6 +479,11 @@ class LegislationTools:
                             f"pueden tratar de otra cosa. Comprueba el título antes de citarlos, y "
                             f"si buscas una norma concreta prueba con su denominación oficial.\n\n"
                         )
+
+            if should_rank and results:
+                results = self._rank_search_results(results, rank_term)[:limit]
+            elif results:
+                results = results[:limit]
 
             if not results:
                 # Construir sugerencias útiles basadas en lo que se buscó
@@ -529,6 +538,110 @@ class LegislationTools:
         if not isinstance(results, list):
             results = [results]
         return results
+
+    @staticmethod
+    def _fold_text(text: str) -> str:
+        """Normaliza texto a minúsculas sin tildes ni puntuación final para comparar relevancia."""
+        nfd = unicodedata.normalize("NFD", text.lower().strip().rstrip("."))
+        return "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+
+    def _rank_search_results(
+        self, results: List[Dict[str, Any]], query_text: str
+    ) -> List[Dict[str, Any]]:
+        """Reordena resultados del BOE por relevancia jurídica.
+
+        Prioriza: coincidencia exacta de título > normas estatales (salvo que la consulta
+        nombre una CCAA) > normas principales frente a leyes modificadoras u órdenes de
+        modelos > jerarquía normativa (Constitución > Leyes > Reales Decretos > Órdenes).
+        """
+        q_fold = self._fold_text(query_text)
+        asks_modification = any(w in q_fold for w in ("modific", "modelo", "reforma", "derog"))
+
+        ccaa_tokens = (
+            "catalun", "andaluc", "galicia", "madrid", "valencia", "pais vasco", "euskadi",
+            "navarra", "aragon", "asturias", "baleares", "canarias", "cantabria",
+            "castilla", "extremadura", "murcia", "rioja", "ceuta", "melilla",
+        )
+        asks_regional = any(tok in q_fold for tok in ccaa_tokens)
+
+        def _score(item: Dict[str, Any]) -> tuple[int, str]:
+            score = 0
+            title_raw = str(item.get("titulo") or "")
+            title_fold = self._fold_text(title_raw)
+
+            # 1. Coincidencia exacta, inicio o cierre exacto del título
+            if title_fold == q_fold:
+                score += 100
+            elif title_fold.startswith(q_fold):
+                score += 40
+            elif q_fold and (
+                title_fold.endswith(f" {q_fold}")
+                or title_fold.endswith(f" del {q_fold}")
+                or title_fold.endswith(f" de {q_fold}")
+                or title_fold.endswith(f" de la {q_fold}")
+                or title_fold.endswith(f" de los {q_fold}")
+                or title_fold.endswith(f" por el {q_fold}")
+            ):
+                score += 35
+            elif q_fold and q_fold in title_fold:
+                score += 15
+
+            # 2. Penalizar normas meramente modificadoras u órdenes de modelos fiscales
+            # Solo penalizamos si la fórmula modificadora aparece ANTES del término buscado
+            # (p. ej. "Ley ..., de modificación del Código Civil"), no cuando una ley principal
+            # añade al final "... y de modificación parcial de otras leyes" (como la Ley 35/2006 del IRPF).
+            if not asks_modification:
+                q_pos = title_fold.find(q_fold) if q_fold else -1
+                prefix = title_fold[:q_pos] if q_pos > 0 else title_fold
+                if any(
+                    phrase in prefix
+                    for phrase in (
+                        "por la que se modifica",
+                        "por el que se modifica",
+                        "de modificacion",
+                        "sobre reforma",
+                        "de reforma",
+                        "por la que se aprueba el modelo",
+                        "por la que se aprueban los modelos",
+                        "de medidas fiscales",
+                        "por la que se establece la deduccion",
+                    )
+                ):
+                    score -= 35
+
+            # 3. Priorizar ámbito estatal salvo que se pregunte por una comunidad autónoma
+            ambito = item.get("ambito")
+            ambito_cod = ambito.get("codigo", "") if isinstance(ambito, dict) else ""
+            if not asks_regional:
+                if ambito_cod == "1":
+                    score += 18
+                elif ambito_cod == "2":
+                    score -= 8
+
+            # 4. Jerarquía normativa
+            rango = item.get("rango")
+            rango_txt = self._fold_text(rango.get("texto", "") if isinstance(rango, dict) else str(rango or ""))
+            if "constitucion" in rango_txt:
+                score += 30
+            elif "ley organica" in rango_txt or "real decreto legislativo" in rango_txt:
+                score += 16
+            elif rango_txt == "ley" or rango_txt.startswith("ley "):
+                score += 14
+            elif "real decreto-ley" in rango_txt:
+                score += 10
+            elif "real decreto" in rango_txt:
+                score += 8
+            elif "orden" in rango_txt or "resolucion" in rango_txt:
+                score -= 5
+
+            # 5. Penalizar levemente títulos muy largos y secundarios
+            score += max(0, 8 - len(title_raw) // 35)
+
+            # Desempate: más reciente primero
+            pub = str(item.get("fecha_publicacion") or "")
+            return (score, pub)
+
+        return sorted(results, key=_score, reverse=True)
 
     def _format_search_results(self, results: List[Dict[str, Any]], limit: int) -> str:
         """Formatea los resultados de búsqueda para mostrar al usuario."""

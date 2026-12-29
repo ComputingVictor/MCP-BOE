@@ -306,3 +306,40 @@ async def test_empty_block_title_falls_back_to_block_id():
     expl = (await tools.explain_law_structure({"law_id": "BOE-A-1978-31229"}))[0].text
     assert "- **preambulo** `preambulo`" in expl
     assert "- ****" not in expl
+
+
+# ---------------------------------------------------------------------------
+# 9. Ranking de relevancia jurídica en search_consolidated_legislation
+# ---------------------------------------------------------------------------
+
+def test_rank_search_results_prioritizes_foundational_state_laws():
+    client = MagicMock()
+    tools = LegislationTools(client)
+
+    candidates = [
+        {
+            "identificador": "BOE-A-2026-999",
+            "titulo": "Ley 4/2026, por la que se modifica la Constitución Española en materia X.",
+            "ambito": {"codigo": "1", "texto": "Estatal"},
+            "rango": {"codigo": "1300", "texto": "Ley"},
+            "fecha_publicacion": "20261001",
+        },
+        {
+            "identificador": "BOE-A-2010-888",
+            "titulo": "Ley autonómica de desarrollo de la Constitución Española.",
+            "ambito": {"codigo": "2", "texto": "Autonómico"},
+            "rango": {"codigo": "1300", "texto": "Ley"},
+            "fecha_publicacion": "20100501",
+        },
+        {
+            "identificador": "BOE-A-1978-31229",
+            "titulo": "Constitución Española.",
+            "ambito": {"codigo": "1", "texto": "Estatal"},
+            "rango": {"codigo": "1350", "texto": "Constitución"},
+            "fecha_publicacion": "19781229",
+        },
+    ]
+
+    ranked = tools._rank_search_results(candidates, "constitucion espanola")
+    assert ranked[0]["identificador"] == "BOE-A-1978-31229"
+
