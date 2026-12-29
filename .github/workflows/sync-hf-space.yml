@@ -16,7 +16,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Prepare Hugging Face Space README metadata
+      - name: Prepare Hugging Face Space files (Gradio SDK free tier)
         run: |
           cat <<'EOF' > /tmp/hf_frontmatter.md
           ---
@@ -24,8 +24,10 @@ jobs:
           emoji: ⚖️
           colorFrom: blue
           colorTo: indigo
-          sdk: docker
-          app_port: 7860
+          sdk: gradio
+          sdk_version: 5.29.0
+          python_version: "3.12"
+          app_file: app.py
           pinned: false
           license: mit
           ---
@@ -33,10 +35,28 @@ jobs:
           EOF
           cat /tmp/hf_frontmatter.md README.md > /tmp/README_HF.md
           mv /tmp/README_HF.md README.md
+
+          cat <<'EOF' > app.py
+          import os
+          from mcp_boe.http_server import run_http_server
+
+          if __name__ == "__main__":
+              run_http_server(
+                  host="0.0.0.0",
+                  port=int(os.getenv("PORT", "7860")),
+              )
+          EOF
+
+          cat <<'EOF' > requirements.txt
+          .
+          EOF
+
+          rm -f Dockerfile .dockerignore
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add README.md
-          git commit -m "chore: add Hugging Face Space metadata"
+          git add README.md app.py requirements.txt
+          git add -u
+          git commit -m "chore: configure Hugging Face Space (Gradio SDK free tier)"
 
       - name: Push to Hugging Face Space
         env:
